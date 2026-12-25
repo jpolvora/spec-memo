@@ -122,7 +122,7 @@ Out of this repo’s Phase 1. Listed so agents do not invent it early.
 - [x] Relocatable consumer hub data (`MEMORY`, `memory/*`, changelog) off `{sharedDir}`-fixed layout.
 - [x] `read-memory` / `update-memory` call spec-memo MCP (or CLI) instead of `Read`/`Write` in the product tree.
 - [x] Skill or git hook blocks new files under product `{plansDir}` / `{specsDir}` / hub memory once the project is bound.
-- [x] **`ws-memo` runtime skill** (this repo, [`.agents/skills/ws-memo/SKILL.md`](.agents/skills/ws-memo/SKILL.md)): routes all 11 MCP tools plus CLI extras. Install into consumers via `memo install-skills` / MCP `install_skills`. Consumer enable/setup remains workflow-skills `ws-spec-memo`.
+- [x] **`ws-memo` runtime skill** (this repo, [`skills/ws-memo/SKILL.md`](skills/ws-memo/SKILL.md)): routes all 11 MCP tools plus CLI extras. Install into consumers via `memo install-skills` / MCP `install_skills`. Consumer enable/setup remains workflow-skills `ws-spec-memo`.
 - [x] **`ws-session-tracking` runtime skill** (this repo): session lifecycle, prompt ingestion, deliverable correlation, rule derivation, activity/timesheet reports.
 
 ---

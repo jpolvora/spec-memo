@@ -266,7 +266,7 @@ Writes are idempotent (a second identical `--write-mcp` reports `already configu
 
 Day-to-day vault ops (all **11** MCP tools + CLI extras) are documented as a project skill:
 
-- [`.agents/skills/ws-memo/SKILL.md`](.agents/skills/ws-memo/SKILL.md)
+- [`skills/ws-memo/SKILL.md`](skills/ws-memo/SKILL.md) (canonical source in this repo; installed into consumers under `.agents/skills/ws-memo/`)
 
 **Preferred install into a consumer repo:**
 
@@ -287,7 +287,7 @@ memo install-skills --scope global --host cursor,antigravity \
 # }
 ```
 
-`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `.agents/skills/ws-memo/` remains a fallback. **Setup** of `specMemo.enabled` in workflow-skills consumers remains [`ws-spec-memo`](https://github.com/jpolvora/workflow-skills) — do not duplicate that bridge here.
+`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `skills/ws-memo/` into the consumer's `.agents/skills/ws-memo/` remains a fallback. **Setup** of `specMemo.enabled` in workflow-skills consumers remains [`ws-spec-memo`](https://github.com/jpolvora/workflow-skills) — do not duplicate that bridge here.
 
 #### Optional agent lifecycle hooks
 
