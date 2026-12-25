@@ -51,7 +51,7 @@ Purpose-built CLI handlers (selected):
 
 US-36 OpenCode snippet shape: `generateHostMcpSnippet` emits, for OpenCode, an `mcp` object with `type: "local"`, `command` as a string array (`["memo","serve"]`), and `enabled: true`; with a non-default vault root it appends `--vaultRoot <root>` to `command` and adds `environment.SPEC_MEMO_ROOT`. No `args` key is emitted (OpenCode `McpLocalConfig` rejects `type: "stdio"` and separate `args`). All other hosts (`cursor`, `vscode`, `antigravity`, `claude`, `generic`) keep `command: "memo"` plus an `args` array. `stripStatusAutostartArgs` removes `--status`, `--no-status`, and `--status-port` from host MCP args so per-editor-window stdio servers never race on port 3124.
 
-CLI binary resolution follows the AGENTS.md contract: prefer `memo` on `PATH`, else `node dist/cli.js` (or an absolute `node <path>/dist/cli.js`). Global symlinks point at `dist/cli.js`, so `npm run build` does not invalidate them.
+CLI binary resolution follows the AGENTS.md contract: prefer `memo` on `PATH`, else `node dist/cli.js` (or an absolute `node <path>/dist/cli.js`). Global symlinks point at `dist/cli.js`, so `npm run compile` does not invalidate them.
 
 Help and version: `printGeneralHelp` lists Core Memory Commands, Utility Commands, and Global Options (`--json`, `-h/--help`); `printCommandHelp` prints per-command usage, and for core tools it derives the property list from `TOOL_DEFINITIONS[...].inputSchema`. `memo --version` / `-v` prints `getPackageVersion()` (or `{ "version": ... }` with `--json`). `isCliMainEntry()` guards the entry point so importing `cli.ts` from tests does not run the CLI.
 

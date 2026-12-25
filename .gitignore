@@ -1,8 +1,9 @@
 # Dependencies
 node_modules/
 
-# Build artifacts
-dist/
+# Build artifacts: dist/ is committed so `npm install -g github:...`
+# git installs work without a build-time TypeScript (see
+# scripts/prepare-build.mjs). Rebuild + commit dist at release time.
 
 # Editor / backups
 *.bak
@@ -24,15 +25,12 @@ credentials.json
 
 # Workflow memory & plans (stored outside git in spec-memo vault)
 .agents/plans/
-.agents/codereviews/
-.agents/skills/ws-shared/runtime/
-.agents/skills/ws-spec-provider-github/
-.agents/skills/ws-spec-provider-azure-devops/
-.agents/skills/ws-senior-developer/
-.agents/skills/ws-shared/MEMORY.md
-.agents/skills/ws-shared/memory/
-.agents/skills/**/runs/
 
 # ws-wiki runtime checkpoints (never commit)
 .agents/specs/wiki/*.state.json
+
+# SDW local runtime (config.json, schema, spec index stay tracked)
+.sdw/state/
+.sdw/sandbox/
+.sdw/worktrees/
 

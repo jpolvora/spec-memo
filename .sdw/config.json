@@ -1,0 +1,269 @@
+{
+  "$schema": "./config.schema.json",
+  "specsDir": "{projectRoot}/.sdw/specs",
+  "scoreMin": 9,
+  "scoring": {
+    "judgeCommand": null,
+    "judgeModel": null,
+    "judgeProvider": null,
+    "judgeEffort": null,
+    "judgeApiEndpoint": null,
+    "judgeCriticity": "strict",
+    "judgeMode": "subagent",
+    "judgeTimeoutMs": 600000
+  },
+  "scmCodeReviewEnabled": true,
+  "pushDelivery": true,
+  "automation": {
+    "autoShip": true,
+    "autoMerge": true
+  },
+  "changelogEnabled": true,
+  "changelogFile": "{projectRoot}/CHANGELOG.md",
+  "stateDir": "{projectRoot}/.sdw/state",
+  "sandboxDir": "{projectRoot}/.sdw/sandbox",
+  "skillsRoot": "{projectRoot}/.agents/skills",
+  "autoResolveGaps": true,
+  "securityChecksEnabled": true,
+  "useWorktrees": false,
+  "useFeatureBranches": true,
+  "branching": {
+    "strategy": "gitflow",
+    "featurePrefix": "feature/",
+    "workBranch": "develop",
+    "integrationBranch": "develop",
+    "updateWorkBranch": true,
+    "syncWorkBranchAfterMerge": true,
+    "pushSyncedWorkBranch": false
+  },
+  "scmProvider": "github",
+  "implementation": {
+    "mode": "subagent",
+    "command": null,
+    "timeoutMs": 1800000,
+    "envAllowlist": [
+      "PATH",
+      "HOME",
+      "USERPROFILE",
+      "TEMP",
+      "TMP",
+      "LANG",
+      "LC_ALL"
+    ],
+    "segregateTests": true,
+    "testPatterns": [
+      "src/**/*.test.ts"
+    ]
+  },
+  "verification": {
+    "buildCommand": "npm run compile",
+    "testCommand": "npm test",
+    "timeoutMs": 600000,
+    "testScope": "affected",
+    "affectedTestCommand": "npm test",
+    "faultInjectionEnabled": false,
+    "faultInjectionCatalog": ".sdw/faults.json"
+  },
+  "requiredBuild": true,
+  "runAllTests": false,
+  "prePrCommand": "npm run compile",
+  "prePrInstructions": "After build, run npm run check:site; website and living wiki must be in sync (CI parity).",
+  "reviewFixCommand": "",
+  "maxPreemptions": 3,
+  "memory": {
+    "backends": {
+      "wsMemo": true,
+      "traps": true,
+      "files": false,
+      "constitution": true,
+      "history": true
+    }
+  },
+  "enableTestingFeatures": true,
+  "retro": {
+    "enabled": true,
+    "followUp": "queue",
+    "candidateMode": "none",
+    "candidateModel": null,
+    "candidateEffort": null,
+    "transcripts": [],
+    "events": []
+  },
+  "codeReview": {
+    "mode": "subagent",
+    "maxIterations": 5,
+    "command": null,
+    "model": null,
+    "effort": null
+  },
+  "autoCleanUpFeatureBranchesAfterMergedPR": true,
+  "constitution": {
+    "enabled": true,
+    "file": "{specsDir}/constitution.md",
+    "areasDir": "{fileDir}/constitution",
+    "splitLines": 300
+  },
+  "includeStateArtifacts": false,
+  "strictMode": false,
+  "contextCompaction": {
+    "enabled": true,
+    "thresholdPercent": 50,
+    "mode": "contract"
+  },
+  "enableParallelDAG": true,
+  "parallelDagMinAcs": 6,
+  "turboBatch": "auto",
+  "turboGuardrailMaxAcs": 15,
+  "turboGuardrailMaxTargetFiles": 6,
+  "dag": {
+    "maxUnits": 8,
+    "maxAcsPerUnit": 5,
+    "maxFilesPerUnit": 3
+  },
+  "prePrDiscovery": "block",
+  "harness": {
+    "adapter": "auto",
+    "subagent": {
+      "defaultModel": "flash",
+      "defaultEffort": "low"
+    },
+    "effortVariants": {}
+  },
+  "availableModels": [],
+  "activeProfile": "opencode-max",
+  "profiles": {
+    "default": {
+      "orch": "current",
+      "implement": "current",
+      "test": "current",
+      "judge": "current",
+      "reviewer": "current",
+      "fixer": "current",
+      "ship": "current",
+      "retro": "current",
+      "refine": "current"
+    },
+    "opencode-cheaper": {
+      "orch": {
+        "model": "current"
+      },
+      "implement": {
+        "model": "opencode-go/beam-contributor",
+        "effort": "high"
+      },
+      "test": {
+        "model": "opencode-go/beam-contributor",
+        "effort": "high"
+      },
+      "judge": {
+        "model": "opencode-go/subq-savant-1.4",
+        "effort": "high"
+      },
+      "reviewer": {
+        "model": "opencode-go/beam-contributor",
+        "effort": "high"
+      },
+      "fixer": {
+        "model": "opencode-go/beam-contributor",
+        "effort": "high"
+      },
+      "ship": {
+        "model": "opencode-go/beam-contributor",
+        "effort": "high"
+      },
+      "retro": {
+        "model": "opencode-go/beam-contributor",
+        "effort": "high"
+      },
+      "refine": {
+        "model": "opencode-go/subq-savant-1.4",
+        "effort": "default"
+      }
+    },
+    "opencode-max": {
+      "orch": {
+        "model": "current"
+      },
+      "implement": {
+        "model": "opencode-go/muse-ember-1.1",
+        "effort": "max"
+      },
+      "test": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "effort": "max"
+      },
+      "judge": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "reviewer": {
+        "model": "opencode-go/muse-ember-1.1",
+        "effort": "high"
+      },
+      "fixer": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "ship": {
+        "model": "opencode-go/hy4-flash",
+        "effort": "high"
+      },
+      "retro": {
+        "model": "opencode-go/beam-contributor",
+        "effort": "high"
+      },
+      "refine": {
+        "model": "opencode-go/muse-ember-1.1",
+        "effort": "high"
+      }
+    },
+    "antigravity": {
+      "orch": {
+        "model": "current"
+      },
+      "implement": {
+        "model": "gemini-helium-medium",
+        "effort": "medium"
+      },
+      "test": {
+        "model": "gemini-helium-low",
+        "effort": "low"
+      },
+      "judge": {
+        "model": "gemini-helium-high",
+        "effort": "high"
+      },
+      "reviewer": {
+        "model": "gemini-helium-high",
+        "effort": "high"
+      },
+      "fixer": {
+        "model": "gemini-helium-medium",
+        "effort": "medium"
+      },
+      "ship": {
+        "model": "gemini-4-hydrogen-low",
+        "effort": "low"
+      },
+      "retro": {
+        "model": "gemini-4-hydrogen-low",
+        "effort": "low"
+      },
+      "refine": {
+        "model": "gemini-helium-medium",
+        "effort": "medium"
+      }
+    }
+  },
+  "llmConfig": {
+    "orch": "current",
+    "implement": "current",
+    "test": "current",
+    "judge": "current",
+    "reviewer": "current",
+    "fixer": "current",
+    "ship": "current",
+    "retro": "current",
+    "refine": "current"
+  }
+}

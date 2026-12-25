@@ -34,7 +34,7 @@
           </svg>
         </div>
         <span>spec-memo</span>
-        <span class="version-badge brand-badge">v0.38.1</span>
+        <span class="version-badge brand-badge">v0.39.0</span>
       </a>
 
       <ul class="nav-links">
@@ -66,7 +66,7 @@
       <div class="hero-pill">
         <span class="hero-pill-dot"></span>
         <span>Local Working Memory for AI Coding Agents</span>
-        <span class="version-badge">v0.38.1</span>
+        <span class="version-badge">v0.39.0</span>
       </div>
 
       <h1 class="hero-title">
@@ -201,7 +201,7 @@
         <div class="faq-code-box">npm install -g --allow-git=all github:jpolvora/spec-memo</div>
         <p><strong>npm 12+ and <code>EALLOWGIT</code>:</strong> npm now blocks git-hosted packages unless you opt in. Pass <code>--allow-git=all</code> on the install command, or persist the setting once:</p>
         <div class="faq-code-box">npm config set allow-git=all</div>
-        <p>Then re-run the install above. Verify with <code>memo --help</code>. Building from a local clone? Use <code>npm install &amp;&amp; npm run build &amp;&amp; npm link</code> instead (see <a href="#faq">FAQ &amp; Setup</a>).</p>
+        <p>Then re-run the install above. Verify with <code>memo --help</code>. Building from a local clone? Use <code>npm install &amp;&amp; npm run compile &amp;&amp; npm link</code> instead (see <a href="#faq">FAQ &amp; Setup</a>).</p>
       </div>
 
       <div class="host-config-wrapper">
@@ -1054,7 +1054,7 @@ memo doctor --fix</code></pre>
             <div class="faq-code-box">
               git clone https://github.com/jpolvora/spec-memo.git<br>
               cd spec-memo<br>
-              npm install &amp;&amp; npm run build<br>
+              npm install &amp;&amp; npm run compile<br>
               npm link
             </div>
           </div>
@@ -1074,7 +1074,7 @@ memo doctor --fix</code></pre>
             <p><strong>Option 2: Global link from clone (Recommended for Dev)</strong></p>
             <div class="faq-code-box">
               cd /path/to/spec-memo<br>
-              npm install &amp;&amp; npm run build<br>
+              npm install &amp;&amp; npm run compile<br>
               npm link
             </div>
             <p>On Windows, this links <code>memo</code>, <code>memo.cmd</code>, and <code>memo.ps1</code> in <code>%AppData%\Roaming\npm</code> (already on PATH). On Linux/macOS, it links into <code>/usr/local/bin</code> or your nvm global prefix.</p>
@@ -1096,7 +1096,7 @@ memo doctor --fix</code></pre>
           </div>
           <div class="faq-card-body">
             <p><strong>No.</strong> The <code>npm link</code> and shims point directly to <code>dist/cli.js</code>.</p>
-            <p>Whenever you make changes and run <code>npm run build</code> (or run in watch mode via <code>npm run watch</code>), TypeScript compiles output directly to <code>dist/cli.js</code>. The global <code>memo</code> command immediately uses the updated code without requiring you to run <code>npm link</code> again.</p>
+            <p>Whenever you make changes and run <code>npm run compile</code> (or run in watch mode via <code>npm run watch</code>), TypeScript compiles output directly to <code>dist/cli.js</code>. The global <code>memo</code> command immediately uses the updated code without requiring you to run <code>npm link</code> again.</p>
           </div>
         </div>
 
@@ -1219,7 +1219,7 @@ memo doctor --fix</code></pre>
       </ul>
 
       <p class="footer-copy">
-        <span class="footer-copy">MIT &mdash; <a href="https://github.com/jpolvora/spec-memo" target="_blank" rel="noopener">jpolvora/spec-memo</a> &mdash; <span class="footer-version">v0.38.1</span> &mdash; Developed by <a href="https://jpolvora.github.io/" target="_blank" rel="noopener">Jone Polvora</a></span>
+        <span class="footer-copy">MIT &mdash; <a href="https://github.com/jpolvora/spec-memo" target="_blank" rel="noopener">jpolvora/spec-memo</a> &mdash; <span class="footer-version">v0.39.0</span> &mdash; Developed by <a href="https://jpolvora.github.io/" target="_blank" rel="noopener">Jone Polvora</a></span>
       </p>
     </div>
   </footer>

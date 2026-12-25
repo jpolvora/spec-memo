@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { compileBootstrapBrief, calculatePayloadSize } from './bootstrap.js';
-import { upsertRecord } from './store.js';
+import { upsertRecord, resolveRecord } from './store.js';
 import { closeIndex } from './indexer.js';
 
 describe('Bootstrap Brief Engine', () => {
@@ -875,6 +875,169 @@ describe('Bootstrap Brief Engine', () => {
     });
     const after = fs.readdirSync(tempProject);
     assert.deepEqual(after, before);
+  });
+
+  it('AC3: resolved trap is never injected into the bootstrap brief across the resolve lifecycle', async () => {
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac3-active-trap',
+      frontmatter: {
+        id: 'trap-ac3-active',
+        title: 'AC3 active trap title',
+        severity: 'high',
+        status: 'active'
+      },
+      body: 'ac3 active trap body token'
+    });
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac3-resolved-trap',
+      frontmatter: {
+        id: 'trap-ac3-resolved',
+        title: 'AC3 resolved trap unique title token',
+        severity: 'critical',
+        hits: 99,
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'ac3resolvedbodytoken unique body'
+    });
+
+    const before = await compileBootstrapBrief({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      path: 'src/ac3.ts'
+    });
+    assert.deepEqual(
+      before.traps.map((t) => t.frontmatter.id).sort(),
+      ['trap-ac3-active', 'trap-ac3-resolved']
+    );
+
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: 'trap-ac3-resolved',
+      reason: 'fixed in consumer'
+    });
+
+    for (const continuation of [false, true]) {
+      const brief = await compileBootstrapBrief({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        path: 'src/ac3.ts',
+        continuation
+      });
+      assert.deepEqual(brief.traps.map((t) => t.frontmatter.id), ['trap-ac3-active']);
+      assert.equal(brief.totalTrapsCount, 1);
+      const serialized = JSON.stringify({ ...brief, budgetReport: undefined });
+      assert.equal(serialized.includes('trap-ac3-resolved'), false, 'resolved trap id must not be injected');
+      assert.equal(
+        serialized.includes('AC3 resolved trap unique title token'),
+        false,
+        'resolved trap title must not be injected'
+      );
+      assert.equal(
+        serialized.includes('ac3resolvedbodytoken'),
+        false,
+        'resolved trap body must not be injected'
+      );
+    }
+  });
+
+  it('AC3: resolved decision and pre-existing resolved trap stay out of the bootstrap brief', async () => {
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'decision',
+      slug: 'ac3-active-decision',
+      frontmatter: {
+        id: 'decision-ac3-active',
+        title: 'AC3 active decision',
+        status: 'active'
+      },
+      body: 'ac3 active decision body'
+    });
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'decision',
+      slug: 'ac3-resolved-decision',
+      frontmatter: {
+        id: 'decision-ac3-resolved',
+        title: 'AC3 resolved decision unique title token',
+        status: 'resolved',
+        resolvedAt: '2026-12-01T00:00:00.000Z',
+        resolutionReason: 'superseded by new architecture'
+      },
+      body: 'ac3resolveddecisionbodytoken'
+    });
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac3-preexisting-resolved-trap',
+      allowDuplicate: true,
+      frontmatter: {
+        id: 'trap-ac3-preexisting-resolved',
+        title: 'AC3 pre-existing resolved trap unique title token',
+        severity: 'critical',
+        status: 'resolved',
+        resolvedAt: '2026-12-01T00:00:00.000Z',
+        resolutionReason: 'already fixed'
+      },
+      body: 'ac3preexistingresolvedbodytoken'
+    });
+
+    const brief = await compileBootstrapBrief({
+      cwd: tempProject,
+      vaultRoot: tempVault
+    });
+
+    assert.deepEqual(brief.traps, []);
+    assert.deepEqual(brief.decisions.map((d) => d.frontmatter.id), ['decision-ac3-active']);
+    assert.equal(brief.totalTrapsCount, 0);
+    assert.equal(brief.totalDecisionsCount, 1);
+    const serialized = JSON.stringify({ ...brief, budgetReport: undefined });
+    assert.equal(serialized.includes('trap-ac3-preexisting-resolved'), false);
+    assert.equal(serialized.includes('decision-ac3-resolved'), false);
+    assert.equal(serialized.includes('ac3preexistingresolvedbodytoken'), false);
+    assert.equal(serialized.includes('ac3resolveddecisionbodytoken'), false);
+  });
+
+  it('AC9: resolved spec with stale linkedPaths is not flagged as spec drift', async () => {
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'spec',
+      slug: 'ac9-resolved-spec-drift',
+      frontmatter: {
+        id: 'spec-ac9-resolved-drift',
+        title: 'AC9 resolved spec with stale proof',
+        status: 'resolved',
+        resolvedAt: '2026-12-01T00:00:00.000Z',
+        resolutionReason: 'spec fixed in consumer',
+        linkedPaths: ['src/dummy.ts'],
+        verifiedAtSha: 'old-commit-sha-000000000000000000000000'
+      },
+      body: 'Resolved spec body must not be drift-scanned'
+    });
+
+    const brief = await compileBootstrapBrief({
+      cwd: tempProject,
+      vaultRoot: tempVault
+    });
+
+    assert.equal(brief.drift, undefined);
+    assert.equal(
+      brief.notices.some((n) => n.includes('Spec drift detected')),
+      false,
+      `resolved spec must not emit drift notices; notices: ${brief.notices.join(' | ')}`
+    );
+    const serialized = JSON.stringify({ ...brief, budgetReport: undefined });
+    assert.equal(serialized.includes('spec-ac9-resolved-drift'), false);
   });
 });
 

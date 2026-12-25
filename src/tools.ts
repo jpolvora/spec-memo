@@ -22,7 +22,7 @@ import {
   SearchOptions
 } from './types.js';
 import { RecordKindSchema, RecordStatusSchema } from './schema.js';
-import { upsertRecord, getRecord, appendEvent, forgetRecord } from './store.js';
+import { upsertRecord, getRecord, appendEvent, forgetRecord, resolveRecord, reactivateRecord } from './store.js';
 import { searchIndexRanked } from './ai/search.js';
 import { resolveVaultAiAgent, VAULT_AI_DEFAULT_TIMEOUT_MS, VAULT_AI_DEFAULT_RANK_TOP_K } from './ai/index.js';
 import type { VaultAiAgent } from './ai/types.js';
@@ -222,8 +222,8 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
         },
         status: {
           type: 'string',
-          enum: ['active', 'paused', 'shipped', 'superseded', 'archived'],
-          description: 'Filter by status (active, paused, shipped, superseded, archived)'
+          enum: ['active', 'paused', 'shipped', 'superseded', 'archived', 'resolved'],
+          description: 'Filter by status (active, paused, shipped, superseded, archived, resolved)'
         },
         tags: {
           type: 'array',
@@ -232,6 +232,7 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
         },
         path: { type: 'string', description: 'Match records whose pathPatterns cover this file path' },
         includeScratch: { type: 'boolean', description: 'Include scratch records (omitted by default)' },
+        includeInactive: { type: 'boolean', description: 'Include inactive records (resolved, archived, superseded; omitted by default)' },
         projectId: { type: 'string', description: 'Specific project ID to search' },
         crossProject: { type: 'boolean', description: 'Search across all bound projects in vault' },
         limit: { type: 'number', description: 'Maximum number of results to return' },
@@ -271,6 +272,7 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
       tags: z.preprocess(preprocessJsonArray, z.array(z.string()).optional()),
       path: z.string().optional(),
       includeScratch: z.boolean().optional(),
+      includeInactive: z.boolean().optional(),
       projectId: z.string().optional(),
       crossProject: z.boolean().optional(),
       limit: z.number().int().positive().optional(),
@@ -562,9 +564,11 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
             'cancel_handoff',
             'activity_report',
             'derive_rules',
-            'export_story'
+            'export_story',
+            'resolve',
+            'reactivate'
           ],
-          description: 'Action to perform (default: "record"). session returns turns for a sessionId, or lists sessions if sessionId is omitted. session_end closes the session and triggers dual sync flush when hybrid or vaultGit is enabled.'
+          description: 'Action to perform (default: "record"). session returns turns for a sessionId, or lists sessions if sessionId is omitted. session_end closes the session and triggers dual sync flush when hybrid or vaultGit is enabled. resolve/reactivate mirror the memo resolve/memo reactivate CLI subcommands through the same store transition (optional reason/pr/commit proof on resolve).'
         },
         body: { type: 'string', description: 'Prompt content or work summary' },
         id: { type: 'string', description: 'Unique record identifier' },
@@ -601,6 +605,15 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
         format: { type: 'string', description: 'Format for rule export (cursor, copilot, claude, gemini, markdown)' },
         feedback: { type: 'string', enum: ['helpful', 'not_helpful', 'stale', 'wrong'], description: 'Feedback type (for feedback action)' },
         comment: { type: 'string', description: 'Optional feedback comment' },
+        kind: {
+          type: 'string',
+          enum: ['trap', 'decision', 'spec', 'plan', 'state', 'log', 'scratch', 'review'],
+          description: 'Record kind (resolve/reactivate lookup by kind+slug)'
+        },
+        slug: { type: 'string', description: 'Record slug (resolve/reactivate lookup by kind+slug)' },
+        reason: { type: 'string', description: 'Optional resolution reason (for resolve action)' },
+        pr: { type: 'string', description: 'Optional proof PR URL/identifier stored as resolutionPr (for resolve action)' },
+        commit: { type: 'string', description: 'Optional proof commit SHA stored as verifiedAtSha (for resolve action)' },
         handoff: {
           type: 'object',
           description: 'Forward-looking handoff baton for the next agent session',
@@ -633,7 +646,9 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
         'activity_report',
         'derive_rules',
         'export_story',
-        'feedback'
+        'feedback',
+        'resolve',
+        'reactivate'
       ]).default('record'),
       body: z.string().optional(),
       id: z.string().optional(),
@@ -669,6 +684,11 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
       format: z.string().optional(),
       feedback: z.enum(['helpful', 'not_helpful', 'stale', 'wrong']).optional(),
       comment: z.string().optional(),
+      kind: RecordKindSchema.optional(),
+      slug: z.string().optional(),
+      reason: z.string().optional(),
+      pr: z.string().optional(),
+      commit: z.string().optional(),
       handoff: z.preprocess(
         preprocessJsonObject,
         z.object({
@@ -1610,6 +1630,51 @@ async function executeToolDirect(name: string, args: unknown): Promise<ToolRespo
           outputPath: promptOpts.promote
         });
         return ok(result);
+      }
+
+      if (action === 'resolve' || action === 'reactivate') {
+        if (!promptOpts.id && !(promptOpts.kind && promptOpts.slug)) {
+          return fail(
+            'INVALID_ARGUMENTS',
+            `Either 'id' or both 'kind' and 'slug' must be provided for ${action} action.`
+          );
+        }
+        // Delegate to the same store transition (vault lock, FTS reindex,
+        // compiled views, vault-git commit, hybrid push scheduling) as the
+        // memo resolve/memo reactivate CLI subcommands; no twelfth tool.
+        try {
+          const result =
+            action === 'resolve'
+              ? await resolveRecord({
+                  cwd: promptOpts.cwd,
+                  projectId: promptOpts.projectId,
+                  vaultRoot: promptOpts.vaultRoot,
+                  id: promptOpts.id,
+                  kind: promptOpts.kind,
+                  slug: promptOpts.slug,
+                  reason: promptOpts.reason,
+                  pr: promptOpts.pr,
+                  commit: promptOpts.commit
+                })
+              : await reactivateRecord({
+                  cwd: promptOpts.cwd,
+                  projectId: promptOpts.projectId,
+                  vaultRoot: promptOpts.vaultRoot,
+                  id: promptOpts.id,
+                  kind: promptOpts.kind,
+                  slug: promptOpts.slug
+                });
+          return ok(result);
+        } catch (err: unknown) {
+          if (isIoGuardError(err)) {
+            return fail('IO_GUARD', err);
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('Record not found')) {
+            return fail('RECORD_NOT_FOUND', msg);
+          }
+          return fail(action === 'resolve' ? 'RESOLVE_FAILED' : 'REACTIVATE_FAILED', err);
+        }
       }
 
       if (action === 'feedback') {

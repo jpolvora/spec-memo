@@ -43,7 +43,7 @@ Package version: **0.37.7** (`develop`). Status marks: `[ ]` planned · `[~]` in
 - [x] **Search & bootstrap explainability.** Optional `explain` on `search` and `bootstrap` MCP tools / CLI (`--explain`): per-hit scoring breakdown (FTS BM25, path affinity, severity, recurrence, hits, feedback) and bootstrap `budgetReport` with candidate byte weights and truncation status; status Memory tab search drawer with Explain Scoring toggle and visual score bars; zero overhead when omitted.
 - [x] **Retrieval lens & memo resume.** Closed-token search intent boost (`decision`/`trap`/`log`) and bootstrap task lens; `budgetReport.omittedIds` / `taskLens` on `--explain`; CLI extra `memo resume` plus MCP `bootstrap.continuation` (alias `resume`) for dump-free default with opt-in session + 3-trap cap. Still 11 MCP tools. No embeddings.
 - [x] **Disposable DB.** Delete `memo.sqlite` and rebuild from the vault. The DB is never the source of truth.
-- [x] **Default search filter.** Exclude `scratch`, `state`, `log`, `review` unless the caller sets `kinds`.
+- [x] **Default search filter.** Exclude `scratch`, `state`, `log`, `review` unless the caller sets `kinds`. Default search also excludes inactive records (`resolved`, `archived`, `superseded`) in every sort mode; pass `includeInactive` / `--include-inactive` or an explicit `status` to recall them.
 
 ---
 
@@ -82,6 +82,7 @@ Do not add an eleventh tool without a [`PRODUCT.PRD`](PRODUCT.PRD) change.
 - [x] **Permission-gated installers.** `install-hooks` and `install-skills` share a TTY wizard for local/global scope, explicit hosts, conflict policy, plan preview, and confirmation; non-TTY writes require explicit flags.
 - [x] **`memo doctor`.** Vault exists, FTS rebuilds, project binds, reports in-repo pollution under a given product root (does not delete). Pollution scan is ignore-aware (`.spec-memo-ignore`), `run.json` matches on filename boundary, `--fix` never deletes tracked files without `--include-tracked`, and legacy import is idempotent per record.
 - [x] **`memo rank`.** CLI-only list of active traps by `occurrences` (optional `--layer`, `--backfill`). Not an MCP tool.
+- [x] **Resolve lifecycle.** `memo resolve` marks a trap/decision/spec/plan resolved when its underlying issue is fixed (optional `--reason`, `--pr` proof, `--commit` into `verifiedAtSha`; no tombstone, file retained as history), and `memo reactivate` restores it to active while appending the cycle to `resolutionHistory`. The same transitions are `resolve`/`reactivate` actions on the existing `prompt` tool (no twelfth MCP tool). Resolved records leave the bootstrap brief and default search (`--include-inactive` recalls them), an above-threshold duplicate upsert reactivates the resolved trap instead of shadowing it, and `gc` never archives or purges resolved records — `gc --dry-run` reports them as retained history (`resolvedRetainedCount`, `details.resolvedRetainedIds`).
 - [x] **`memo import <productRoot>`.** See § Import.
 - [x] **`memo export-vault` / `memo import-vault`.** Backup and restore vault archives with optional AES-256-GCM encryption.
 - [x] **Help and errors on stderr; machine-readable JSON on stdout** when `--json` is passed.
@@ -122,7 +123,7 @@ Out of this repo’s Phase 1. Listed so agents do not invent it early.
 - [x] Relocatable consumer hub data (`MEMORY`, `memory/*`, changelog) off `{sharedDir}`-fixed layout.
 - [x] `read-memory` / `update-memory` call spec-memo MCP (or CLI) instead of `Read`/`Write` in the product tree.
 - [x] Skill or git hook blocks new files under product `{plansDir}` / `{specsDir}` / hub memory once the project is bound.
-- [x] **`ws-memo` runtime skill** (this repo, [`.agents/skills/ws-memo/SKILL.md`](.agents/skills/ws-memo/SKILL.md)): routes all 11 MCP tools plus CLI extras. Install into consumers via `memo install-skills` / MCP `install_skills`. Consumer enable/setup remains workflow-skills `ws-spec-memo`.
+- [x] **`ws-memo` runtime skill** (this repo, [`skills/ws-memo/SKILL.md`](skills/ws-memo/SKILL.md)): routes all 11 MCP tools plus CLI extras. Install into consumers via `memo install-skills` / MCP `install_skills`. Consumer enable/setup remains SDW `.sdw/config.json` `memory.backends.wsMemo` via `sdw-memory`.
 - [x] **`ws-session-tracking` runtime skill** (this repo): session lifecycle, prompt ingestion, deliverable correlation, rule derivation, activity/timesheet reports.
 
 ---
@@ -200,6 +201,8 @@ Out of this repo’s Phase 1. Listed so agents do not invent it early.
 | Human README | `[x]` [`README.md`](README.md) |
 | Runtime (Phases 1–7 complete) | `[x]` |
 | Living feature wiki & published site (`docs/wiki/`, `ws-wiki` generator, CI drift gate) | `[x]` |
+| SDW development harness (18 `sdw-*` skills, `.sdw/config.json`, `.sdw/specs/` registry) | `[x]` |
+| Product skills canonical source under `skills/ws-memo`, `skills/ws-session-tracking` (redistributed via npm + `memo install-skills`) | `[x]` |
 
 
 

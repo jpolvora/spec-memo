@@ -24,7 +24,7 @@ npm install -g github:jpolvora/spec-memo
 git clone https://github.com/jpolvora/spec-memo.git
 cd spec-memo
 npm install
-npm run build
+npm run compile
 npm link
 ```
 
@@ -39,11 +39,11 @@ When actively developing `spec-memo` or working from a local clone:
 ```bash
 cd /path/to/spec-memo
 npm install
-npm run build
+npm run compile
 npm link
 ```
 * **How it works:** npm creates a global symlink/shim (`memo` on Unix; `memo`, `memo.cmd`, `memo.ps1` on Windows) in your global npm prefix directory (e.g., `%AppData%\Roaming\npm` on Windows, `/usr/local/bin` or `~/.nvm/versions/node/<ver>/bin` on Linux/macOS).
-* **Live Rebuild Invariant:** The link points directly to `dist/cli.js`. Whenever you compile changes with `npm run build`, your global `memo` command reflects the latest code immediately without needing to re-link or re-install.
+* **Live Rebuild Invariant:** The link points directly to `dist/cli.js`. Whenever you compile changes with `npm run compile`, your global `memo` command reflects the latest code immediately without needing to re-link or re-install.
 
 ##### Option 2: Global Install from Local Path
 ```bash
@@ -266,7 +266,7 @@ Writes are idempotent (a second identical `--write-mcp` reports `already configu
 
 Day-to-day vault ops (all **11** MCP tools + CLI extras) are documented as a project skill:
 
-- [`.agents/skills/ws-memo/SKILL.md`](.agents/skills/ws-memo/SKILL.md)
+- [`skills/ws-memo/SKILL.md`](skills/ws-memo/SKILL.md) (canonical source in this repo; installed into consumers under `.agents/skills/ws-memo/`)
 
 **Preferred install into a consumer repo:**
 
@@ -287,7 +287,7 @@ memo install-skills --scope global --host cursor,antigravity \
 # }
 ```
 
-`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `.agents/skills/ws-memo/` remains a fallback. **Setup** of `specMemo.enabled` in workflow-skills consumers remains [`ws-spec-memo`](https://github.com/jpolvora/workflow-skills) — do not duplicate that bridge here.
+`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `skills/ws-memo/` into the consumer's `.agents/skills/ws-memo/` remains a fallback. **Setup** of the memory backend in SDW consumers remains `.sdw/config.json` `memory.backends.wsMemo` via `sdw-memory` — do not duplicate that bridge here.
 
 #### Optional agent lifecycle hooks
 
@@ -345,7 +345,7 @@ From a source checkout:
 
 ```bash
 npm install
-npm run build
+npm run compile
 node dist/cli.js bootstrap
 # or: npm link  →  memo …
 ```
@@ -965,6 +965,24 @@ memo reconcile --clean-sidecars
 
 ---
 
+## Development workflow (SDW)
+
+This repository is developed with [Spec-Driven Workflow](https://github.com/jpolvora/spec-driven-workflow) (SDW): 18 `sdw-*` skills installed consumer-local under `.agents/skills/` (see `skills-lock.json`), workspace config in `.sdw/config.json`, and specifications of record in `.sdw/specs/` (registry: `index.specs.md`). SDW is a development-harness dependency only; the shipped `spec-memo` product has no SDW runtime dependency.
+
+```bash
+# Install all partners (18 sdw-* skills) into ./.agents/skills/
+npx skills add jpolvora/spec-driven-workflow --skill sdw-router --skill sdw-config --skill sdw-doctor --skill sdw-spec --skill sdw-run --skill sdw-batch --skill sdw-retro --skill sdw-monitor --skill sdw-yolo --skill sdw-rules --skill sdw-security-checks --skill sdw-code-review --skill sdw-fixer --skill sdw-memory --skill sdw-ship-pr --skill sdw-changelog --skill sdw-project --skill sdw-verify -a opencode -a cursor -y
+
+# Initialize/refresh the .sdw/ workspace and verify the installation
+node .agents/skills/sdw-config/scripts/sdw_config.cjs init
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+```
+
+Requires Node.js 22.20 or later (`.nvmrc` pins Node 22). The spec-memo-owned product skills `ws-memo` and `ws-session-tracking` live in `skills/` as canonical source and are redistributed to consumers via the npm package and `memo install-skills` (destinations remain `<consumer>/.agents/skills/ws-*`). The pre-SDW specification archive under `.agents/specs/` is historical record; new specs go in `.sdw/specs/`.
+
+---
+
 ## 📋 Command & Tool Reference
 
 | Command / Tool | Role | Key Options |
@@ -972,12 +990,14 @@ memo reconcile --clean-sidecars
 | `status` | Query read-only operational dashboard, daemon reachability, configuration, and storage statistics (aliases: `info`, `state`, `setup --check`) | `--check`, `--cwd`, `--vaultRoot`, `--json` |
 | `setup` | Configure deployment mode & agent host MCP wiring | `--mode`, `--url`, `--host`, `--print-mcp`, `--write-mcp`, `--json` |
 | `bootstrap` | Compile token-budgeted session brief (dump-free by default; no session history unless `continuation`) | `--maxBytes` (overrides `config.json` `bootstrap.maxBytes`, default 8192), `--query`, `--path`, `--slug`, `--session-id`, `--explain`, MCP `continuation` (alias `resume`, default `false`) |
-| `search` | Filtered FTS5 retrieval across records | `--kind`, `--tags`, `--path`, `--all`, `--sort` (`relevance`\|`occurrences`\|`updated`\|`hits`), `--hit-ids`, `--session-id`, `--explain`, `--include-expired`, `--as-of` |
+| `search` | Filtered FTS5 retrieval across records (defaults exclude inactive `resolved`/`archived`/`superseded`; pass `--include-inactive` or an explicit `--status` to recall them) | `--kind`, `--tags`, `--path`, `--all`, `--sort` (`relevance`\|`occurrences`\|`updated`\|`hits`), `--hit-ids`, `--session-id`, `--explain`, `--include-expired`, `--include-inactive`, `--as-of` |
 | `get` | Read one record by id or kind+slug (eligible kinds bump `hits`) | `--id` or `--kind`+`--slug`, `--session-id` |
 | `upsert` | Create or update typed memory record. Object-shaped `pathPatterns`/`tags`/`linkedPaths` return `Invalid record frontmatter` (never a raw `TypeError`); string scalars coerce to one-element arrays | `--kind`, `--title`, `--severity`, `--path-patterns`, `--body` |
 | `append` | Append chronological event log | `--event`, `--kind` |
-| `forget` | Archive or permanently delete record | `--id`, `--purge` |
-| `gc` | Apply TTL retention and compact plans | `--dry-run`, `--project`, `--purge` |
+| `forget` | Archive or permanently delete record (use `memo resolve` instead when the underlying issue is fixed) | `--id`, `--purge` |
+| `resolve` | Mark a record resolved (issue fixed): status `resolved` with `resolvedAt`, `--reason`, and proof (`--pr`, `--commit` into `verifiedAtSha`); file retained as history, no tombstone. Also a `prompt` action | `--id` or positional id, `--kind`+`--slug`, `--reason`, `--pr`, `--commit` |
+| `reactivate` | Return a resolved record to `active`, clearing active resolution fields and appending the cycle to `resolutionHistory`. Also a `prompt` action | `--id` or positional id, `--kind`+`--slug` |
+| `gc` | Apply TTL retention and compact plans (resolved records are always retained as history — never archived or purged; `--dry-run` names them under `resolvedRetainedCount` / `details.resolvedRetainedIds`) | `--dry-run`, `--project`, `--purge` |
 | `promote` | Safe export of record to product repo | `--id`, `--to`, `--format` (`raw`/`adr`/`madr`/`skill`), `--force`, `--limit` |
 | `check_version` / `check-version` | Compare running version to npm latest | `--json` |
 | `install_skills` / `install-skills` | Install `ws-memo` / `ws-session-tracking` into selected local or global host roots | `--scope`, `--host`, `--conflictPolicy`, `--yes`, `--dry-run`, `--json` |
@@ -1033,7 +1053,7 @@ The status monitor and SSE listener answer browser well-known probes (`GET /favi
 
 **How do I make the `memo` command available on my PATH (Windows / Linux / macOS)?**
 
-Run `npm link` inside your `spec-memo` clone directory. This links the package bin (`"memo": "./dist/cli.js"`) to your npm global directory (e.g. `%AppData%\Roaming\npm` on Windows or `/usr/local/bin` on Linux). After running `npm run build`, `memo` is immediately accessible in any new terminal session without re-linking. See [Making `memo` Available Globally on PATH](#making-memo-available-globally-on-path-windows-linux-macos) for manual shim alternatives and PATH troubleshooting.
+Run `npm link` inside your `spec-memo` clone directory. This links the package bin (`"memo": "./dist/cli.js"`) to your npm global directory (e.g. `%AppData%\Roaming\npm` on Windows or `/usr/local/bin` on Linux). After running `npm run compile`, `memo` is immediately accessible in any new terminal session without re-linking. See [Making `memo` Available Globally on PATH](#making-memo-available-globally-on-path-windows-linux-macos) for manual shim alternatives and PATH troubleshooting.
 
 ---
 

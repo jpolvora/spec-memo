@@ -17,7 +17,7 @@ export const RecordKindSchema = z.enum([
 
 export const RecordStatusSchema = z.preprocess(
   (val) => (typeof val === 'string' ? val.trim().toLowerCase() : val),
-  z.enum(['active', 'paused', 'shipped', 'superseded', 'archived', 'completed'])
+  z.enum(['active', 'paused', 'shipped', 'superseded', 'archived', 'completed', 'resolved'])
 );
 
 /**
@@ -69,6 +69,22 @@ export const RecordFrontmatterSchema = z.object({
   ttl: z.string().optional(),
   expires_at: DateOrStringSchema.optional(),
   archivedReason: z.string().optional(),
+  resolvedAt: DateOrStringSchema.optional(),
+  resolutionReason: z.string().optional(),
+  resolutionPr: z.string().optional(),
+  resolutionHistory: z
+    .array(
+      z
+        .object({
+          resolvedAt: DateOrStringSchema.optional(),
+          resolutionReason: z.string().optional(),
+          resolutionPr: z.string().optional(),
+          verifiedAtSha: z.string().optional(),
+          reactivatedAt: DateOrStringSchema.optional()
+        })
+        .passthrough()
+    )
+    .optional(),
   expired: z.boolean().optional(),
   pathPatterns: z.array(z.string()).optional(),
   tags: z.array(z.string()).optional(),

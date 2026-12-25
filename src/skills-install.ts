@@ -42,7 +42,7 @@ function assertAllowedSkill(id: string): asserts id is AllowedSkill {
 }
 
 function packagedSkillDir(skillId: AllowedSkill, packageRoot = getPackageRoot()): string {
-  return path.join(packageRoot, '.agents', 'skills', skillId);
+  return path.join(packageRoot, 'skills', skillId);
 }
 
 /** Recursively list relative file paths under dir (posix separators). */

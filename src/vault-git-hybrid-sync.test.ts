@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import * as http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import {
   ensureVaultStructure,
@@ -18,10 +19,12 @@ import {
   REQUIRED_VAULT_GITIGNORE
 } from './vault.js';
 import { upsertRecord, appendEvent, forgetRecord } from './store.js';
+import { flushDebouncedPushes, clearDebouncedPushes } from './hybrid-sync.js';
 import { closeIndex } from './indexer.js';
 import { startSessionRecord, endSessionRecord } from './prompt.js';
 import { syncDual, flushOnShutdown } from './dual-sync.js';
 import { runCli } from './cli.js';
+import { executeTool } from './tools.js';
 import { runDoctor } from './doctor.js';
 import { runStatusCheck, formatStatusDashboard } from './status-cmd.js';
 import { readVaultGitState, redactVaultGitError } from './vault-git-state.js';
@@ -32,6 +35,22 @@ function gitLog(root: string): string {
   } catch {
     return '';
   }
+}
+
+type ResolveLifecycleResult = { id: string; status?: string; path?: string };
+type LifecycleStore = {
+  resolveRecord?: (options: Record<string, unknown>) => Promise<ResolveLifecycleResult>;
+  reactivateRecord?: (options: Record<string, unknown>) => Promise<ResolveLifecycleResult>;
+};
+
+async function loadLifecycleStore(): Promise<{
+  resolveRecord: NonNullable<LifecycleStore['resolveRecord']>;
+  reactivateRecord: NonNullable<LifecycleStore['reactivateRecord']>;
+}> {
+  const mod = (await import('./store.js')) as unknown as LifecycleStore;
+  assert.equal(typeof mod.resolveRecord, 'function', 'resolveRecord must be exported from src/store.ts');
+  assert.equal(typeof mod.reactivateRecord, 'function', 'reactivateRecord must be exported from src/store.ts');
+  return { resolveRecord: mod.resolveRecord!, reactivateRecord: mod.reactivateRecord! };
 }
 
 function enableVaultGit(
@@ -334,6 +353,273 @@ describe('vault-git-hybrid-sync', () => {
     await forgetRecord({ cwd: tempProject, vaultRoot: tempVault, id: created.id });
     assert.equal(gitLog(tempVault).includes('append'), false);
     assert.equal(gitLog(tempVault).includes('forget'), false);
+  });
+
+  it('AC2: batched resolve and reactivate commit resolve/reactivate <kind>:<id>', async () => {
+    enableVaultGit(tempVault);
+    assert.equal(initVaultGit(tempVault), true);
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'batched-resolve',
+      frontmatter: { title: 'Batched resolve', pathPatterns: ['src/**'] },
+      body: 'Batched resolve commit message.'
+    });
+    assert.equal(gitLog(tempVault).includes('upsert trap:'), false);
+
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'fixed in consumer'
+    });
+    assert.match(gitLog(tempVault), /resolve trap:trap-batched-resolve/);
+
+    await reactivateRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id
+    });
+    assert.match(gitLog(tempVault), /reactivate trap:trap-batched-resolve/);
+  });
+
+  it('AC2: atomic resolve and reactivate commit resolve/reactivate <kind>:<id>', async () => {
+    enableVaultGit(tempVault, { atomic: true });
+    assert.equal(initVaultGit(tempVault), true);
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'atomic-resolve',
+      frontmatter: { title: 'Atomic resolve', pathPatterns: ['src/**'] },
+      body: 'Atomic resolve commit message.'
+    });
+
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'fixed in consumer'
+    });
+    assert.match(gitLog(tempVault), /resolve trap:trap-atomic-resolve/);
+
+    await reactivateRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id
+    });
+    assert.match(gitLog(tempVault), /reactivate trap:trap-atomic-resolve/);
+  });
+
+  it('AC2: resolve and reactivate schedule hybrid push with the updated status', async () => {
+    const pushes: Array<Record<string, any>> = [];
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && (req.url || '').startsWith('/api/sync/push')) {
+        let raw = '';
+        req.on('data', (chunk) => {
+          raw += chunk;
+        });
+        req.on('end', () => {
+          let payload: Record<string, any> = {};
+          try {
+            payload = JSON.parse(raw);
+          } catch {
+            payload = {};
+          }
+          pushes.push(payload);
+          const records = Array.isArray(payload?.changeset?.records) ? payload.changeset.records : [];
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              applied: records.length,
+              skipped: 0,
+              conflicts: 0,
+              dryRun: false,
+              recordsApplied: []
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.address() as { port: number };
+    const cfgPath = path.join(tempVault, 'config.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.mode = 'hybrid';
+    cfg.remote = { url: `http://127.0.0.1:${addr.port}` };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+
+    try {
+      const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+      const trap = await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'hybrid-resolve',
+        frontmatter: { title: 'Hybrid resolve', pathPatterns: ['src/**'] },
+        body: 'Hybrid push scheduling on lifecycle transitions.'
+      });
+      assert.equal(pushes.length, 0, 'upsert in store does not schedule hybrid push');
+
+      await resolveRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'fixed'
+      });
+      await flushDebouncedPushes();
+      assert.ok(pushes.length >= 1, 'resolve must schedule a hybrid push');
+      const resolvedRecord = (pushes[0]?.changeset?.records || []).find(
+        (record: any) => record?.frontmatter?.id === trap.id
+      );
+      assert.ok(resolvedRecord, 'hybrid push changeset must include the resolved record');
+      assert.equal(resolvedRecord.frontmatter.status, 'resolved');
+
+      const pushesAfterResolve = pushes.length;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await reactivateRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        id: trap.id
+      });
+      await flushDebouncedPushes();
+      assert.ok(pushes.length > pushesAfterResolve, 'reactivate must schedule a hybrid push');
+      const activeRecord = (pushes[pushes.length - 1]?.changeset?.records || []).find(
+        (record: any) => record?.frontmatter?.id === trap.id
+      );
+      assert.ok(activeRecord, 'hybrid push changeset must include the reactivated record');
+      assert.equal(activeRecord.frontmatter.status, 'active');
+    } finally {
+      clearDebouncedPushes();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('AC14 (spec 00100): prompt resolve and reactivate delegate to the store transition and vault-git/hybrid sync path', async () => {
+    const pushes: Array<Record<string, any>> = [];
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && (req.url || '').startsWith('/api/sync/push')) {
+        let raw = '';
+        req.on('data', (chunk) => {
+          raw += chunk;
+        });
+        req.on('end', () => {
+          let payload: Record<string, any> = {};
+          try {
+            payload = JSON.parse(raw);
+          } catch {
+            payload = {};
+          }
+          pushes.push(payload);
+          const records = Array.isArray(payload?.changeset?.records) ? payload.changeset.records : [];
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              applied: records.length,
+              skipped: 0,
+              conflicts: 0,
+              dryRun: false,
+              recordsApplied: []
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.address() as { port: number };
+    const cfgPath = path.join(tempVault, 'config.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.mode = 'hybrid';
+    cfg.remote = { url: `http://127.0.0.1:${addr.port}` };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+    enableVaultGit(tempVault);
+    assert.equal(initVaultGit(tempVault), true);
+
+    try {
+      const trap = await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'prompt-action-sync',
+        frontmatter: {
+          id: 'trap-prompt-action-sync',
+          title: 'Prompt action sync',
+          pathPatterns: ['src/**']
+        },
+        body: 'Prompt action prompt-action-sync body.'
+      });
+      assert.equal(gitLog(tempVault).includes('upsert trap:'), false);
+
+      const resolveRes = await executeTool('prompt', {
+        action: 'resolve',
+        id: trap.id,
+        reason: 'fixed via prompt action',
+        pr: 'https://github.com/jpolvora/spec-memo/pull/414',
+        commit: 'feedbeef',
+        cwd: tempProject,
+        vaultRoot: tempVault
+      });
+      if (resolveRes.isError) {
+        assert.fail(`prompt resolve must succeed, got ${resolveRes.code}: ${resolveRes.error}`);
+      }
+      const resolvedData = resolveRes.data as { id: string; status: string };
+      assert.equal(resolvedData.id, trap.id);
+      assert.equal(resolvedData.status, 'resolved');
+      assert.match(gitLog(tempVault), /resolve trap:trap-prompt-action-sync/);
+
+      await flushDebouncedPushes();
+      assert.ok(pushes.length >= 1, 'prompt resolve must schedule a hybrid push');
+      const pushedResolved = (pushes[0]?.changeset?.records || []).find(
+        (record: any) => record?.frontmatter?.id === trap.id
+      );
+      assert.ok(pushedResolved, 'hybrid push changeset must include the prompt-resolved record');
+      assert.equal(pushedResolved.frontmatter.status, 'resolved');
+      assert.equal(pushedResolved.frontmatter.resolutionReason, 'fixed via prompt action');
+
+      const pushesAfterResolve = pushes.length;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const reactivateRes = await executeTool('prompt', {
+        action: 'reactivate',
+        id: trap.id,
+        cwd: tempProject,
+        vaultRoot: tempVault
+      });
+      if (reactivateRes.isError) {
+        assert.fail(
+          `prompt reactivate must succeed, got ${reactivateRes.code}: ${reactivateRes.error}`
+        );
+      }
+      const reactivatedData = reactivateRes.data as { id: string; status: string };
+      assert.equal(reactivatedData.id, trap.id);
+      assert.equal(reactivatedData.status, 'active');
+      assert.match(gitLog(tempVault), /reactivate trap:trap-prompt-action-sync/);
+
+      await flushDebouncedPushes();
+      assert.ok(pushes.length > pushesAfterResolve, 'prompt reactivate must schedule a hybrid push');
+      const pushedActive = (pushes[pushes.length - 1]?.changeset?.records || []).find(
+        (record: any) => record?.frontmatter?.id === trap.id
+      );
+      assert.ok(pushedActive, 'hybrid push changeset must include the prompt-reactivated record');
+      assert.equal(pushedActive.frontmatter.status, 'active');
+    } finally {
+      clearDebouncedPushes();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('AC17: dual sync still commits vault-git when hybrid fails', async () => {

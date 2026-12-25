@@ -2171,6 +2171,799 @@ describe('CLI start, stop, restart, and service shortcuts (spec 0065)', () => {
   });
 });
 
+describe('CLI resolve/reactivate and inactive search (spec 00100)', { concurrency: false }, () => {
+  async function withCliVault(
+    fn: (ctx: { tempVault: string; tempRepo: string }) => Promise<void>
+  ): Promise<void> {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-memo-cli-ac56-'));
+    const tempVault = path.join(tempDir, 'vault');
+    const tempRepo = path.join(tempDir, 'repo');
+    fs.mkdirSync(tempVault, { recursive: true });
+    fs.mkdirSync(path.join(tempRepo, '.git'), { recursive: true });
+    try {
+      await fn({ tempVault, tempRepo });
+    } finally {
+      closeIndex(tempVault);
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  async function captureRunCli(
+    args: string[]
+  ): Promise<{ code: number; logs: string; errors: string }> {
+    let logs = '';
+    let errors = '';
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...parts: unknown[]) => {
+      logs += parts.join(' ') + '\n';
+    };
+    console.error = (...parts: unknown[]) => {
+      errors += parts.join(' ') + '\n';
+    };
+    try {
+      const code = await runCli(args);
+      return { code, logs, errors };
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+  }
+
+  async function seedCliAc5Fixture(tempRepo: string, tempVault: string): Promise<void> {
+    const { upsertRecord } = await import('./store.js');
+    const fixture = [
+      { slug: 'cli-ac5-active', id: 'trap-cli-ac5-active', status: 'active' as const, updated: '2026-12-01T00:00:00.000Z' },
+      { slug: 'cli-ac5-resolved', id: 'trap-cli-ac5-resolved', status: 'resolved' as const, updated: '2026-12-02T00:00:00.000Z' },
+      { slug: 'cli-ac5-archived', id: 'trap-cli-ac5-archived', status: 'archived' as const, updated: '2026-12-03T00:00:00.000Z' }
+    ];
+    for (const item of fixture) {
+      await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: item.slug,
+        allowDuplicate: true,
+        frontmatter: {
+          id: item.id,
+          title: `CLI AC5 ${item.status}`,
+          status: item.status,
+          tags: ['cli-ac5-token'],
+          updated: item.updated
+        },
+        body: `cli-ac5-token ${item.status} body`
+      });
+    }
+  }
+
+  it('AC5: memo search --include-inactive returns resolved and archived records', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      await seedCliAc5Fixture(tempRepo, tempVault);
+
+      const defaultRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(defaultRun.code, 0, defaultRun.errors);
+      const defaultParsed = JSON.parse(defaultRun.logs.trim());
+      assert.deepEqual(
+        defaultParsed.hits.map((h: { id: string }) => h.id),
+        ['trap-cli-ac5-active']
+      );
+
+      const includeRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--include-inactive',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(includeRun.code, 0, includeRun.errors);
+      const includeParsed = JSON.parse(includeRun.logs.trim());
+      assert.deepEqual(
+        includeParsed.hits.map((h: { id: string }) => h.id).sort(),
+        ['trap-cli-ac5-active', 'trap-cli-ac5-archived', 'trap-cli-ac5-resolved']
+      );
+      const statusById = new Map(
+        includeParsed.hits.map((h: { id: string; status: string }) => [h.id, h.status])
+      );
+      assert.equal(statusById.get('trap-cli-ac5-resolved'), 'resolved');
+      assert.equal(statusById.get('trap-cli-ac5-archived'), 'archived');
+    });
+  });
+
+  it('AC5 negative: memo search explicit --status filters return resolved and archived records without --include-inactive', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      await seedCliAc5Fixture(tempRepo, tempVault);
+
+      const resolvedRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--status',
+        'resolved',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(resolvedRun.code, 0, resolvedRun.errors);
+      const resolvedParsed = JSON.parse(resolvedRun.logs.trim());
+      assert.deepEqual(
+        resolvedParsed.hits.map((h: { id: string }) => h.id),
+        ['trap-cli-ac5-resolved']
+      );
+
+      const archivedRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--status',
+        'archived',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(archivedRun.code, 0, archivedRun.errors);
+      const archivedParsed = JSON.parse(archivedRun.logs.trim());
+      assert.deepEqual(
+        archivedParsed.hits.map((h: { id: string }) => h.id),
+        ['trap-cli-ac5-archived']
+      );
+    });
+  });
+
+  it('AC13 (spec 00100): memo get of a resolved record keeps hit accounting and --include-inactive search manufactures no hits', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac13-resolved-hit',
+        frontmatter: {
+          id: 'trap-cli-ac13-resolved-hit',
+          title: 'CLI AC13 resolved hit accounting',
+          pathPatterns: ['src/cli/**'],
+          tags: ['cli-ac13-token']
+        },
+        body: 'cli-ac13-token resolved hit accounting body.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'fixed via CLI',
+        commit: 'abc1234'
+      });
+
+      const searchRun = await captureRunCli([
+        'search',
+        'cli-ac13-token',
+        '--include-inactive',
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(searchRun.code, 0, searchRun.errors);
+      const searchParsed = JSON.parse(searchRun.logs.trim()) as {
+        hits: Array<{ id: string; status: string; hits?: number; lastHit?: string | null }>;
+      };
+      const hit = searchParsed.hits.find((h) => h.id === trap.id);
+      assert.ok(hit, 'include-inactive search must return the resolved record');
+      assert.equal(hit!.status, 'resolved');
+      assert.equal(hit!.hits, 0);
+      assert.equal(hit!.lastHit, null);
+
+      const afterSearch = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(afterSearch);
+      assert.equal(afterSearch!.frontmatter.hits, undefined);
+      assert.equal(afterSearch!.frontmatter.lastHit, undefined);
+
+      const getRun = await captureRunCli([
+        'get',
+        trap.id,
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(getRun.code, 0, getRun.errors);
+      const getParsed = JSON.parse(getRun.logs.trim()) as {
+        frontmatter: {
+          status?: string;
+          hits?: number;
+          lastHit?: string;
+          resolutionReason?: string;
+        };
+      };
+      assert.equal(getParsed.frontmatter.status, 'resolved');
+      assert.equal(getParsed.frontmatter.hits, 1);
+      assert.match(String(getParsed.frontmatter.lastHit), /^\d{4}-\d{2}-\d{2}T/);
+      assert.equal(getParsed.frontmatter.resolutionReason, 'fixed via CLI');
+
+      const afterGet = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(afterGet);
+      assert.equal(afterGet!.frontmatter.hits, 1);
+
+      const searchAgain = await captureRunCli([
+        'search',
+        'cli-ac13-token',
+        '--include-inactive',
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(searchAgain.code, 0, searchAgain.errors);
+      const searchAgainParsed = JSON.parse(searchAgain.logs.trim()) as {
+        hits: Array<{ id: string; hits?: number }>;
+      };
+      const hitAgain = searchAgainParsed.hits.find((h) => h.id === trap.id);
+      assert.ok(hitAgain);
+      assert.equal(hitAgain!.hits, 1);
+      const finalRecord = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(finalRecord);
+      assert.equal(finalRecord!.frontmatter.hits, 1);
+    });
+  });
+
+  it('AC6: memo reactivate returns a resolved record to active and clears active resolution fields while retaining history', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac6-reactivate',
+        frontmatter: {
+          id: 'trap-cli-ac6-reactivate',
+          title: 'CLI AC6 reactivate',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI reactivate body.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'fixed by CLI consumer',
+        pr: 'https://github.com/jpolvora/spec-memo/pull/102',
+        commit: 'feedface'
+      });
+
+      const firstRun = await captureRunCli([
+        'reactivate',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(firstRun.code, 0, firstRun.errors);
+      const firstParsed = JSON.parse(firstRun.logs.trim());
+      assert.equal(firstParsed.id, trap.id);
+      assert.equal(firstParsed.status, 'active');
+
+      let rec = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, 'active');
+      assert.equal(rec.frontmatter.resolvedAt, undefined);
+      assert.equal(rec.frontmatter.resolutionReason, undefined);
+      assert.equal(rec.frontmatter.resolutionPr, undefined);
+      assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
+      assert.equal(rec.frontmatter.resolutionHistory?.[0].resolutionReason, 'fixed by CLI consumer');
+      assert.equal(
+        rec.frontmatter.resolutionHistory?.[0].resolutionPr,
+        'https://github.com/jpolvora/spec-memo/pull/102'
+      );
+      assert.equal(typeof rec.frontmatter.resolutionHistory?.[0].reactivatedAt, 'string');
+
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'second fix by CLI consumer',
+        pr: 'https://github.com/jpolvora/spec-memo/pull/103',
+        commit: 'cafebabe'
+      });
+      const secondRun = await captureRunCli([
+        'reactivate',
+        '--id',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(secondRun.code, 0, secondRun.errors);
+      const secondParsed = JSON.parse(secondRun.logs.trim());
+      assert.equal(secondParsed.id, trap.id);
+      assert.equal(secondParsed.status, 'active');
+
+      rec = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, 'active');
+      assert.equal(rec.frontmatter.resolvedAt, undefined);
+      assert.equal(rec.frontmatter.resolutionReason, undefined);
+      assert.equal(rec.frontmatter.resolutionPr, undefined);
+      assert.deepEqual(
+        rec.frontmatter.resolutionHistory?.map((entry) => entry.resolutionReason),
+        ['fixed by CLI consumer', 'second fix by CLI consumer']
+      );
+    });
+  });
+
+  it('AC8: memo resolve twice succeeds as a no-op with a clear already-resolved message', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac8-resolve-twice',
+        frontmatter: {
+          id: 'trap-cli-ac8-resolve-twice',
+          title: 'CLI AC8 resolve twice',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI AC8 resolve twice body.'
+      });
+
+      const firstRun = await captureRunCli([
+        'resolve',
+        trap.id,
+        '--reason',
+        'fixed via CLI',
+        '--pr',
+        'https://github.com/jpolvora/spec-memo/pull/301',
+        '--commit',
+        'cafebabe',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(firstRun.code, 0, firstRun.errors);
+      const firstParsed = JSON.parse(firstRun.logs.trim());
+      assert.equal(firstParsed.id, trap.id);
+      assert.equal(firstParsed.status, 'resolved');
+      assert.notEqual(firstParsed.alreadyResolved, true);
+
+      const recAfterFirst = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(recAfterFirst);
+      assert.equal(recAfterFirst.frontmatter.status, 'resolved');
+      assert.equal(recAfterFirst.frontmatter.resolutionReason, 'fixed via CLI');
+      assert.equal(
+        recAfterFirst.frontmatter.resolutionPr,
+        'https://github.com/jpolvora/spec-memo/pull/301'
+      );
+      assert.equal(recAfterFirst.frontmatter.verifiedAtSha, 'cafebabe');
+      const snapshot = fs.readFileSync(trap.path, 'utf8');
+
+      const secondRun = await captureRunCli([
+        'resolve',
+        '--id',
+        trap.id,
+        '--reason',
+        'second attempt',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(secondRun.code, 0, secondRun.errors);
+      const secondParsed = JSON.parse(secondRun.logs.trim());
+      assert.equal(secondParsed.id, trap.id);
+      assert.equal(secondParsed.status, 'resolved');
+      assert.equal(secondParsed.alreadyResolved, true);
+      assert.match(String(secondParsed.message || ''), /already resolved/i);
+      assert.ok(String(secondParsed.message || '').includes(trap.id));
+      assert.equal(
+        fs.readFileSync(trap.path, 'utf8'),
+        snapshot,
+        'double resolve must not rewrite the resolved record'
+      );
+
+      const thirdRun = await captureRunCli([
+        'resolve',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(thirdRun.code, 0, thirdRun.errors);
+      assert.match(thirdRun.logs, /already resolved/i);
+      assert.ok(thirdRun.logs.includes(trap.id));
+      assert.equal(fs.readFileSync(trap.path, 'utf8'), snapshot);
+    });
+  });
+
+  it('AC8: memo reactivate twice succeeds as a no-op with a clear already-active message', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac8-reactivate-twice',
+        frontmatter: {
+          id: 'trap-cli-ac8-reactivate-twice',
+          title: 'CLI AC8 reactivate twice',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI AC8 reactivate twice body.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'fixed via CLI reactivate',
+        pr: 'https://github.com/jpolvora/spec-memo/pull/302',
+        commit: 'deadbeef'
+      });
+
+      const firstRun = await captureRunCli([
+        'reactivate',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(firstRun.code, 0, firstRun.errors);
+      const firstParsed = JSON.parse(firstRun.logs.trim());
+      assert.equal(firstParsed.id, trap.id);
+      assert.equal(firstParsed.status, 'active');
+      assert.notEqual(firstParsed.alreadyActive, true);
+      const snapshot = fs.readFileSync(trap.path, 'utf8');
+
+      const secondRun = await captureRunCli([
+        'reactivate',
+        '--kind',
+        'trap',
+        '--slug',
+        'cli-ac8-reactivate-twice',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(secondRun.code, 0, secondRun.errors);
+      const secondParsed = JSON.parse(secondRun.logs.trim());
+      assert.equal(secondParsed.id, trap.id);
+      assert.equal(secondParsed.status, 'active');
+      assert.equal(secondParsed.alreadyActive, true);
+      assert.match(String(secondParsed.message || ''), /already active/i);
+      assert.ok(String(secondParsed.message || '').includes(trap.id));
+      assert.equal(
+        fs.readFileSync(trap.path, 'utf8'),
+        snapshot,
+        'double reactivate must not rewrite the active record'
+      );
+
+      const thirdRun = await captureRunCli([
+        'reactivate',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(thirdRun.code, 0, thirdRun.errors);
+      assert.match(thirdRun.logs, /already active/i);
+      assert.ok(thirdRun.logs.includes(trap.id));
+      assert.equal(fs.readFileSync(trap.path, 'utf8'), snapshot);
+
+      const rec = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, 'active');
+      assert.equal(rec.frontmatter.resolvedAt, undefined);
+      assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
+    });
+  });
+
+  it('AC8: memo resolve and memo reactivate non-existent id error like forget and write nothing', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord } = await import('./store.js');
+      const existing = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac8-existing',
+        frontmatter: {
+          id: 'trap-cli-ac8-existing',
+          title: 'CLI AC8 existing seed',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI AC8 existing seed body.'
+      });
+      const beforeFiles = fs.readdirSync(path.dirname(existing.path)).sort();
+      const beforeContent = fs.readFileSync(existing.path, 'utf8');
+      const missingId = 'trap-cli-ac8-ghost';
+
+      const forgetRun = await captureRunCli([
+        'forget',
+        missingId,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(forgetRun.code, 1, 'forget on a missing id must exit 1');
+      const forgetParsed = JSON.parse(forgetRun.logs.trim());
+      assert.equal(forgetParsed.isError, true);
+      assert.equal(forgetParsed.error, `Record not found: ${missingId}`);
+
+      const resolveRun = await captureRunCli([
+        'resolve',
+        missingId,
+        '--reason',
+        'nope',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(resolveRun.code, 1, 'resolve on a missing id must exit 1');
+      assert.ok(
+        resolveRun.logs.trim().startsWith('{'),
+        `resolve --json must emit JSON error output, got: ${resolveRun.logs.trim()} ${resolveRun.errors.trim()}`
+      );
+      const resolveParsed = JSON.parse(resolveRun.logs.trim());
+      assert.equal(resolveParsed.isError, true);
+      assert.equal(resolveParsed.error, forgetParsed.error);
+
+      const reactivateRun = await captureRunCli([
+        'reactivate',
+        missingId,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(reactivateRun.code, 1, 'reactivate on a missing id must exit 1');
+      assert.ok(reactivateRun.logs.trim().startsWith('{'));
+      const reactivateParsed = JSON.parse(reactivateRun.logs.trim());
+      assert.equal(reactivateParsed.isError, true);
+      assert.equal(reactivateParsed.error, forgetParsed.error);
+
+      assert.deepEqual(fs.readdirSync(path.dirname(existing.path)).sort(), beforeFiles);
+      assert.equal(fs.readFileSync(existing.path, 'utf8'), beforeContent);
+      const tombstonesDir = path.join(tempVault, '.sync', 'tombstones');
+      if (fs.existsSync(tombstonesDir)) {
+        for (const file of fs.readdirSync(tombstonesDir)) {
+          assert.equal(
+            fs.readFileSync(path.join(tombstonesDir, file), 'utf8').includes(missingId),
+            false,
+            `no tombstone may be written for missing ${missingId}`
+          );
+        }
+      }
+    });
+  });
+
+  it('AC9: status monitor and canvas accept resolved records and expose resolved status', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, getRecord } = await import('./store.js');
+      const { createActivityBus } = await import('./activity.js');
+      const { startStatusServer } = await import('./status.js');
+      const { generateProjectGraph, startCanvasServer } = await import('./canvas.js');
+
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac9-resolved-consumer',
+        allowDuplicate: true,
+        frontmatter: {
+          id: 'trap-cli-ac9-resolved',
+          title: 'CLI AC9 resolved consumer record',
+          status: 'resolved',
+          resolvedAt: '2026-12-01T00:00:00.000Z',
+          resolutionReason: 'fixed in consumer',
+          resolutionPr: 'https://github.com/jpolvora/spec-memo/pull/103',
+          verifiedAtSha: 'feedface',
+          tags: ['cli-ac9-resolved-token']
+        },
+        body: 'cli-ac9-resolved-token body'
+      });
+      const stored = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(stored);
+      const projectId = String(stored!.frontmatter.project);
+
+      const graph = generateProjectGraph(tempVault, projectId);
+      const graphNode = graph.nodes.find((n) => n.id === trap.id);
+      assert.ok(graphNode, 'canvas graph must include resolved records');
+      assert.equal(graphNode!.status, 'resolved');
+
+      const savedTokens = {
+        auth: process.env.SPEC_MEMO_AUTH_TOKEN,
+        sse: process.env.SPEC_MEMO_SSE_TOKEN,
+        status: process.env.SPEC_MEMO_STATUS_TOKEN
+      };
+      delete process.env.SPEC_MEMO_AUTH_TOKEN;
+      delete process.env.SPEC_MEMO_SSE_TOKEN;
+      delete process.env.SPEC_MEMO_STATUS_TOKEN;
+      try {
+        const canvasServer = await startCanvasServer({
+          vaultRoot: tempVault,
+          port: 0,
+          host: '127.0.0.1'
+        });
+        try {
+          const canvasRes = await fetch(
+            `${canvasServer.url}/api/project/${encodeURIComponent(projectId)}/graph`
+          );
+          assert.equal(canvasRes.status, 200);
+          const canvasGraph = (await canvasRes.json()) as {
+            nodes: Array<{ id: string; status: string }>;
+          };
+          const httpNode = canvasGraph.nodes.find((n) => n.id === trap.id);
+          assert.ok(httpNode, 'canvas HTTP graph must include resolved records');
+          assert.equal(httpNode!.status, 'resolved');
+        } finally {
+          await canvasServer.close();
+        }
+
+        const bus = createActivityBus({ capacity: 50 });
+        const statusServer = await startStatusServer({
+          vaultRoot: tempVault,
+          port: 0,
+          host: '127.0.0.1',
+          activityBus: bus
+        });
+        try {
+          const recordsRes = await fetch(
+            `${statusServer.url}/api/records?project=${encodeURIComponent(projectId)}`
+          );
+          assert.equal(recordsRes.status, 200);
+          const payload = (await recordsRes.json()) as {
+            records: Array<{ id: string; status: string }>;
+          };
+          const item = payload.records.find((r) => r.id === trap.id);
+          assert.ok(item, 'status monitor records API must include resolved records');
+          assert.equal(item!.status, 'resolved');
+        } finally {
+          bus.close();
+          await statusServer.close();
+        }
+      } finally {
+        if (savedTokens.auth !== undefined) process.env.SPEC_MEMO_AUTH_TOKEN = savedTokens.auth;
+        if (savedTokens.sse !== undefined) process.env.SPEC_MEMO_SSE_TOKEN = savedTokens.sse;
+        if (savedTokens.status !== undefined) process.env.SPEC_MEMO_STATUS_TOKEN = savedTokens.status;
+      }
+    });
+  });
+
+  it('AC11: general and subcommand help document memo resolve and memo reactivate lifecycle options', async () => {
+    const general = await captureRunCli(['--help']);
+    assert.equal(general.code, 0, general.errors);
+    assert.match(general.logs, /\bresolve\b/, 'general help must list resolve');
+    assert.match(general.logs, /\breactivate\b/, 'general help must list reactivate');
+
+    const resolveHelp = await captureRunCli(['resolve', '--help']);
+    assert.equal(resolveHelp.code, 0, resolveHelp.errors);
+    assert.ok(resolveHelp.logs.includes('Usage: memo resolve'));
+    assert.ok(resolveHelp.logs.includes('--reason'));
+    assert.ok(resolveHelp.logs.includes('--pr'));
+    assert.ok(resolveHelp.logs.includes('--commit'));
+
+    const reactivateHelp = await captureRunCli(['reactivate', '--help']);
+    assert.equal(reactivateHelp.code, 0, reactivateHelp.errors);
+    assert.ok(reactivateHelp.logs.includes('Usage: memo reactivate'));
+    assert.match(reactivateHelp.logs, /resolutionHistory/);
+  });
+
+  it('AC11: memo search --help documents the --include-inactive CLI flag', async () => {
+    const searchHelp = await captureRunCli(['search', '--help']);
+    assert.equal(searchHelp.code, 0, searchHelp.errors);
+    assert.ok(
+      searchHelp.logs.includes('--include-inactive'),
+      `search help must document --include-inactive, got:\n${searchHelp.logs}`
+    );
+    assert.match(searchHelp.logs, /inactive/i);
+    assert.match(searchHelp.logs, /resolved/i);
+  });
+
+  it('AC12: memo gc --dry-run names resolved records as retained history in text and JSON output', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord } = await import('./store.js');
+      const past = new Date(Date.now() - 10 * 86400 * 1000).toISOString();
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac12-resolved-retained',
+        frontmatter: {
+          id: 'trap-cli-ac12-resolved-retained',
+          title: 'CLI AC12 resolved retained trap',
+          pathPatterns: ['src/**/*.ts'],
+          expires_at: past,
+          created: past,
+          updated: past
+        },
+        body: 'Resolved trap must stay outside GC archive and purge.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'issue fixed in consumer repo'
+      });
+      const before = fs.readFileSync(trap.path, 'utf8');
+
+      const jsonRun = await captureRunCli([
+        'gc',
+        '--dry-run',
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(jsonRun.code, 0, jsonRun.errors);
+      const parsed = JSON.parse(jsonRun.logs.trim()) as {
+        dryRun: boolean;
+        resolvedRetainedCount?: number;
+        details?: { resolvedRetainedIds?: string[] };
+      };
+      assert.equal(parsed.dryRun, true);
+      assert.equal(parsed.resolvedRetainedCount, 1);
+      assert.ok(
+        Array.isArray(parsed.details?.resolvedRetainedIds),
+        'gc result details must name resolved retained ids'
+      );
+      assert.ok(parsed.details!.resolvedRetainedIds!.includes(trap.id));
+
+      const textRun = await captureRunCli([
+        'gc',
+        '--dry-run',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(textRun.code, 0, textRun.errors);
+      assert.match(textRun.logs, /resolved/i, 'gc dry-run text must mention resolved treatment');
+      assert.match(textRun.logs, /retain/i, 'gc dry-run text must say resolved records are retained');
+      assert.ok(
+        textRun.logs.includes(trap.id),
+        `gc dry-run text must name the resolved retained record ${trap.id}`
+      );
+
+      assert.equal(
+        fs.readFileSync(trap.path, 'utf8'),
+        before,
+        'gc dry-run must not modify the resolved record'
+      );
+    });
+  });
+});
+
 
 
 

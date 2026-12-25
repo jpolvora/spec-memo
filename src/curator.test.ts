@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { runGc, isRecordExpired, compactPlanRecord } from './curator.js';
-import { upsertRecord, getRecord } from './store.js';
+import { upsertRecord, getRecord, resolveRecord } from './store.js';
 import { searchIndex, openIndex, closeIndex } from './indexer.js';
 import { executeTool } from './tools.js';
 
@@ -359,6 +359,165 @@ Created artifacts...
       const details = (data as { details?: { purgedFiles?: string[]; compactedPlans?: string[] } }).details;
       assert.equal(details?.purgedFiles, undefined);
       assert.equal(details?.compactedPlans, undefined);
+    });
+
+    it('AC12: runGc retains resolved records across archive, purge, and dry-run paths and names them in dry-run details', async () => {
+      type Ac12GcResult = import('./types.js').GcResult & {
+        resolvedRetainedCount?: number;
+        details?: {
+          purgedFiles: string[];
+          compactedPlans: string[];
+          compactedLogs?: string[];
+          resolvedRetainedIds?: string[];
+        };
+      };
+      const now = Date.now();
+      const past = new Date(now - 10 * 86400 * 1000).toISOString();
+      const resolvedIds: string[] = [];
+      const resolvedPaths: string[] = [];
+
+      for (const kind of ['trap', 'decision', 'plan', 'spec'] as const) {
+        const rec = await upsertRecord({
+          vaultRoot,
+          cwd: productRepo,
+          kind,
+          slug: `ac12-resolved-${kind}`,
+          frontmatter: {
+            title: `AC12 resolved ${kind}`,
+            ...(kind === 'plan' ? { status: 'active' as const } : {}),
+            expires_at: past,
+            created: past,
+            updated: past
+          },
+          body: `Resolved ${kind} history must survive GC archive and purge paths.`
+        });
+        await resolveRecord({
+          cwd: productRepo,
+          vaultRoot,
+          id: rec.id,
+          reason: `ac12 fixed ${kind}`
+        });
+        resolvedIds.push(rec.id);
+        resolvedPaths.push(rec.path);
+      }
+
+      for (const kind of ['scratch', 'review'] as const) {
+        const rec = await upsertRecord({
+          vaultRoot,
+          cwd: productRepo,
+          kind,
+          slug: `ac12-legacy-resolved-${kind}`,
+          frontmatter: {
+            title: `AC12 legacy resolved ${kind}`,
+            status: 'resolved' as const,
+            expires_at: past,
+            created: past,
+            updated: past
+          },
+          body: `Legacy resolved ${kind} TTL must never purge or archive this retained history.`
+        });
+        resolvedIds.push(rec.id);
+        resolvedPaths.push(rec.path);
+      }
+
+      const archiveControl = await upsertRecord({
+        vaultRoot,
+        cwd: productRepo,
+        kind: 'trap',
+        slug: 'ac12-active-expired-archive-control',
+        frontmatter: {
+          title: 'AC12 active expired archive control',
+          pathPatterns: ['src/control.ts'],
+          expires_at: past,
+          created: past,
+          updated: past
+        },
+        body: 'Active expired trap control must still archive.'
+      });
+
+      const dry = (await runGc({
+        vaultRoot,
+        cwd: productRepo,
+        dryRun: true,
+        now
+      })) as Ac12GcResult;
+      assert.strictEqual(dry.dryRun, true);
+      assert.strictEqual(dry.trapsArchivedCount, 1);
+      assert.strictEqual(
+        dry.resolvedRetainedCount,
+        resolvedIds.length,
+        'gc dry-run result must count resolved records retained as history'
+      );
+      assert.deepEqual(
+        [...(dry.details?.resolvedRetainedIds ?? [])].sort(),
+        [...resolvedIds].sort(),
+        'gc dry-run result details must name each resolved record retained as history'
+      );
+      for (const filePath of resolvedPaths) {
+        assert.strictEqual(fs.existsSync(filePath), true, `dry-run must keep ${filePath}`);
+      }
+
+      const live = (await runGc({
+        vaultRoot,
+        cwd: productRepo,
+        dryRun: false,
+        now
+      })) as Ac12GcResult;
+      assert.strictEqual(live.trapsArchivedCount, 1);
+      const archivedControl = await getRecord({
+        vaultRoot,
+        cwd: productRepo,
+        kind: 'trap',
+        slug: 'ac12-active-expired-archive-control'
+      });
+      assert.strictEqual(archivedControl?.frontmatter.status, 'archived');
+      assert.strictEqual(archivedControl?.frontmatter.archivedReason, 'expired');
+      assert.ok(archiveControl.id);
+
+      for (let i = 0; i < resolvedIds.length; i++) {
+        const rec = await getRecord({ vaultRoot, cwd: productRepo, id: resolvedIds[i] });
+        assert.ok(rec, `resolved record ${resolvedIds[i]} must survive default gc`);
+        assert.strictEqual(rec!.frontmatter.status, 'resolved');
+        assert.strictEqual(rec!.frontmatter.archivedReason, undefined);
+        assert.strictEqual(fs.existsSync(resolvedPaths[i]), true);
+      }
+
+      const purgeControl = await upsertRecord({
+        vaultRoot,
+        cwd: productRepo,
+        kind: 'trap',
+        slug: 'ac12-active-expired-purge-control',
+        frontmatter: {
+          title: 'AC12 active expired purge control',
+          pathPatterns: ['src/control-purge.ts'],
+          expires_at: past,
+          created: past,
+          updated: past
+        },
+        body: 'Active expired trap control must purge when --purge is passed.'
+      });
+
+      await runGc({
+        vaultRoot,
+        cwd: productRepo,
+        dryRun: false,
+        purge: true,
+        now
+      });
+      const purgedControl = await getRecord({ vaultRoot, cwd: productRepo, id: purgeControl.id });
+      assert.strictEqual(purgedControl, null, 'active expired trap control must be purged');
+
+      for (let i = 0; i < resolvedIds.length; i++) {
+        const rec = await getRecord({ vaultRoot, cwd: productRepo, id: resolvedIds[i] });
+        assert.ok(rec, `resolved record ${resolvedIds[i]} must survive gc --purge`);
+        assert.strictEqual(rec!.frontmatter.status, 'resolved');
+        assert.strictEqual(rec!.frontmatter.archivedReason, undefined);
+        assert.strictEqual(
+          fs.existsSync(resolvedPaths[i]),
+          true,
+          `gc --purge must not unlink resolved record ${resolvedIds[i]}`
+        );
+      }
     });
   });
 });

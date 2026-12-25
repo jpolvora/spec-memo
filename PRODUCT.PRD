@@ -344,6 +344,7 @@ Split a row into `*.spec.md` only when that slice starts. Until then this table 
 | 2026-09-29 | us-85-tool-input-harden | Upsert array frontmatter hardening + idempotent `session_end` (skipped: no-session) + single-active sessionId inference; v0.37.8; npm test 926 pass |
 | 2026-10-11 | us-94-dsh-host | `memo setup --host dsh` YAML insert patch for DeepSeek Harness profiles (cwd binding, streamable-http, verify, idempotent); v0.38.0; npm test 952 pass |
 | 2026-10-11 | us-94-dsh-install-fixes | DSH install-time fixes: Windows `dsh.cmd` shim spawned via shell (false `DSH_CLI_NOT_FOUND`), Electron-managed profile verification skips with warning, stdio `env` layer keeps the bearer token past the harness credential scrub; v0.38.1; npm test 955 pass |
+| 2026-12-25 | sdw-migration | Development harness replaced with SDW (18 `sdw-*` skills consumer-local, adapted `.sdw/config.json`, spec `00001` repaired to canonical format); product skills `ws-memo`/`ws-session-tracking` moved to `skills/` as the redistribution source (installer/packaging source paths only, consumer destinations unchanged) | v0.38.2; spec `00002-migrate-spec-memo-development-harness-fr` |
 
 ## 12. Related docs
 

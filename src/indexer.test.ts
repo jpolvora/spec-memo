@@ -7,6 +7,7 @@ import { upsertRecord, getRecord } from './store.js';
 import { searchIndex, rebuildIndex, closeIndex, openIndex, indexRecord } from './indexer.js';
 import { parseRecord, serializeRecord } from './schema.js';
 import { runDoctor } from './doctor.js';
+import { importWorkflowTree } from './importer.js';
 
 describe('SQLite FTS5 Indexer and Search Engine', () => {
   let tempVault: string;
@@ -871,6 +872,563 @@ describe('SQLite FTS5 Indexer and Search Engine', () => {
       query: 'us86-move-token'
     });
     assert.equal(searchHits.filter((h) => h.id === sharedId).length, 1);
+  });
+
+  const seedAc4InactiveFixture = async (): Promise<void> => {
+    const inactiveStatuses = ['resolved', 'archived', 'superseded'] as const;
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac4-active',
+      allowDuplicate: true,
+      frontmatter: {
+        id: 'trap-ac4-active',
+        title: 'AC4 filter token active',
+        tags: ['ac4filtertoken'],
+        severity: 'high',
+        status: 'active',
+        hits: 5,
+        occurrences: 2,
+        updated: '2026-12-01T00:00:00.000Z'
+      },
+      body: 'ac4filtertoken active body'
+    });
+    for (let i = 0; i < inactiveStatuses.length; i++) {
+      const status = inactiveStatuses[i];
+      await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: `ac4-${status}`,
+        allowDuplicate: true,
+        frontmatter: {
+          id: `trap-ac4-${status}`,
+          title: `AC4 filter token ${status}`,
+          tags: ['ac4filtertoken'],
+          severity: 'critical',
+          status,
+          hits: 90 - i,
+          occurrences: 90 - i,
+          updated: `2026-12-0${4 - i}T00:00:00.000Z`
+        },
+        body: `ac4filtertoken ${status} body`
+      });
+    }
+  };
+
+  it('AC4: default relevance search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'relevance'
+    });
+    assert.deepEqual(hits.map((h) => h.id), ['trap-ac4-active']);
+  });
+
+  it('AC4: default updated search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const withQuery = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'updated'
+    });
+    assert.deepEqual(withQuery.map((h) => h.id), ['trap-ac4-active']);
+
+    const withoutQuery = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      sort: 'updated'
+    });
+    assert.deepEqual(withoutQuery.map((h) => h.id), ['trap-ac4-active']);
+  });
+
+  it('AC4: default occurrences search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'occurrences'
+    });
+    assert.deepEqual(hits.map((h) => h.id), ['trap-ac4-active']);
+  });
+
+  it('AC4: default hits search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'hits'
+    });
+    assert.deepEqual(hits.map((h) => h.id), ['trap-ac4-active']);
+  });
+
+  const seedAc5InactiveFixture = async (): Promise<void> => {
+    const fixture = [
+      { status: 'active' as const, updated: '2026-12-01T00:00:00.000Z', count: 10 },
+      { status: 'resolved' as const, updated: '2026-12-02T00:00:00.000Z', count: 12 },
+      { status: 'archived' as const, updated: '2026-12-03T00:00:00.000Z', count: 14 }
+    ];
+    for (const item of fixture) {
+      await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: `ac5-${item.status}`,
+        allowDuplicate: true,
+        frontmatter: {
+          id: `trap-ac5-${item.status}`,
+          title: `AC5 inactive filter ${item.status}`,
+          tags: ['ac5filtertoken'],
+          severity: item.status === 'active' ? 'medium' : 'critical',
+          status: item.status,
+          hits: item.count,
+          occurrences: item.count,
+          updated: item.updated
+        },
+        body: `ac5filtertoken ${item.status} body`
+      });
+    }
+  };
+
+  it('AC5: includeInactive and explicit inactive status filters return resolved and archived records in relevance and updated modes', async () => {
+    await seedAc5InactiveFixture();
+
+    for (const sort of ['relevance', 'updated'] as const) {
+      const includeInactive = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        query: 'ac5filtertoken',
+        sort,
+        includeInactive: true
+      });
+      assert.deepEqual(
+        includeInactive.map((h) => h.id).sort(),
+        ['trap-ac5-active', 'trap-ac5-archived', 'trap-ac5-resolved'],
+        `includeInactive ${sort} must return active, resolved, and archived records`
+      );
+
+      const explicitUnion = (['active', 'resolved', 'archived'] as const)
+        .flatMap((status) =>
+          searchIndex({ cwd: tempProject, vaultRoot: tempVault, query: 'ac5filtertoken', sort, status }).map(
+            (h) => h.id
+          )
+        )
+        .sort();
+      assert.deepEqual(
+        includeInactive.map((h) => h.id).sort(),
+        explicitUnion,
+        `includeInactive ${sort} set must equal the union of explicit status filters`
+      );
+
+      const resolved = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        query: 'ac5filtertoken',
+        sort,
+        status: 'resolved'
+      });
+      assert.deepEqual(resolved.map((h) => h.id), ['trap-ac5-resolved']);
+      assert.equal(resolved[0]?.status, 'resolved');
+
+      const archived = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        query: 'ac5filtertoken',
+        sort,
+        status: 'archived'
+      });
+      assert.deepEqual(archived.map((h) => h.id), ['trap-ac5-archived']);
+      assert.equal(archived[0]?.status, 'archived');
+    }
+  });
+
+  it('AC5: includeInactive and explicit inactive status filters return resolved and archived records in occurrences and hits sort modes', async () => {
+    await seedAc5InactiveFixture();
+
+    for (const sort of ['occurrences', 'hits'] as const) {
+      const includeInactive = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        query: 'ac5filtertoken',
+        sort,
+        includeInactive: true
+      });
+      assert.deepEqual(
+        includeInactive.map((h) => h.id).sort(),
+        ['trap-ac5-active', 'trap-ac5-archived', 'trap-ac5-resolved'],
+        `includeInactive ${sort} must return active, resolved, and archived records`
+      );
+
+      const resolved = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        sort,
+        status: 'resolved'
+      });
+      assert.deepEqual(
+        resolved.map((h) => h.id),
+        ['trap-ac5-resolved'],
+        `explicit status resolved ${sort} must return only resolved records`
+      );
+      assert.equal(resolved[0]?.status, 'resolved');
+
+      const archived = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        sort,
+        status: 'archived'
+      });
+      assert.deepEqual(
+        archived.map((h) => h.id),
+        ['trap-ac5-archived'],
+        `explicit status archived ${sort} must return only archived records`
+      );
+      assert.equal(archived[0]?.status, 'archived');
+    }
+  });
+
+  it('AC5 regression: includeInactive returns only active plus inactive statuses in every sort mode', async () => {
+    const statuses = ['active', 'resolved', 'archived', 'superseded', 'paused', 'shipped', 'completed'] as const;
+    for (const status of statuses) {
+      await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: `ac5r-${status}`,
+        allowDuplicate: true,
+        frontmatter: {
+          id: `trap-ac5r-${status}`,
+          title: `AC5R inactive boundary ${status}`,
+          tags: ['ac5rtoken'],
+          severity: 'medium',
+          status,
+          hits: 1,
+          occurrences: 1,
+          updated: '2026-12-04T00:00:00.000Z'
+        },
+        body: `ac5rtoken ${status} body`
+      });
+    }
+
+    for (const sort of ['relevance', 'updated', 'occurrences', 'hits'] as const) {
+      const defaults = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        query: 'ac5rtoken',
+        sort
+      });
+      assert.deepEqual(
+        defaults.map((h) => h.id).sort(),
+        ['trap-ac5r-active'],
+        `default ${sort} must return active records only`
+      );
+
+      const hits = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        query: 'ac5rtoken',
+        sort,
+        includeInactive: true
+      });
+      assert.deepEqual(
+        hits.map((h) => h.id).sort(),
+        ['trap-ac5r-active', 'trap-ac5r-archived', 'trap-ac5r-resolved', 'trap-ac5r-superseded'],
+        `includeInactive ${sort} must exclude paused, shipped, and completed records`
+      );
+    }
+  });
+
+  it('AC5 negative: explicit status resolved returns resolved records without includeInactive', async () => {
+    await seedAc5InactiveFixture();
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac5filtertoken',
+      status: 'resolved'
+    });
+    assert.deepEqual(hits.map((h) => h.id), ['trap-ac5-resolved']);
+    assert.equal(hits[0]?.status, 'resolved');
+  });
+
+  it('AC5: includeInactive returns a lifecycle-resolved record and explicit status resolved reaches it without includeInactive', async () => {
+    const { resolveRecord } = await import('./store.js');
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac5-lifecycle',
+      frontmatter: {
+        id: 'trap-ac5-lifecycle',
+        title: 'AC5 lifecycle resolved trap',
+        tags: ['ac5lifecycle'],
+        severity: 'high'
+      },
+      body: 'ac5lifecycle lifecycle body unique text'
+    });
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'fixed by consumer'
+    });
+
+    const defaultHits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac5lifecycle'
+    });
+    assert.deepEqual(defaultHits, []);
+
+    const included = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac5lifecycle',
+      includeInactive: true
+    });
+    assert.deepEqual(included.map((h) => h.id), ['trap-ac5-lifecycle']);
+    assert.equal(included[0]?.status, 'resolved');
+
+    const explicit = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac5lifecycle',
+      status: 'resolved'
+    });
+    assert.deepEqual(explicit.map((h) => h.id), ['trap-ac5-lifecycle']);
+    assert.equal(explicit[0]?.status, 'resolved');
+  });
+
+  it('AC9: schema accepts resolved status with resolution fields, round-trips it, and defaults absent status to active', () => {
+    const raw = `---
+id: trap-ac9-schema-resolved
+kind: trap
+project: proj-ac9
+status: resolved
+created: 2026-08-23T12:00:00.000Z
+updated: 2026-08-24T12:00:00.000Z
+source: agent
+resolvedAt: 2026-08-24T12:00:00.000Z
+resolutionReason: fixed in consumer
+resolutionPr: https://github.com/jpolvora/spec-memo/pull/100
+verifiedAtSha: abc123def456
+resolutionHistory:
+  - resolvedAt: 2026-07-01T00:00:00.000Z
+    resolutionReason: first fix attempt
+    resolutionPr: https://github.com/jpolvora/spec-memo/pull/90
+    verifiedAtSha: "111111"
+    reactivatedAt: 2026-07-02T00:00:00.000Z
+---
+Resolved body text.
+`;
+    const parsed = parseRecord(raw);
+    assert.equal(parsed.frontmatter.status, 'resolved');
+    assert.equal(parsed.frontmatter.resolvedAt, '2026-08-24T12:00:00.000Z');
+    assert.equal(parsed.frontmatter.resolutionReason, 'fixed in consumer');
+    assert.equal(parsed.frontmatter.resolutionPr, 'https://github.com/jpolvora/spec-memo/pull/100');
+    assert.equal(parsed.frontmatter.verifiedAtSha, 'abc123def456');
+    assert.equal(parsed.frontmatter.resolutionHistory?.length, 1);
+    assert.equal(parsed.frontmatter.resolutionHistory?.[0]?.resolutionReason, 'first fix attempt');
+    assert.equal(parsed.frontmatter.resolutionHistory?.[0]?.reactivatedAt, '2026-07-02T00:00:00.000Z');
+
+    const reparsed = parseRecord(serializeRecord(parsed));
+    assert.equal(reparsed.frontmatter.status, 'resolved');
+    assert.equal(reparsed.frontmatter.resolvedAt, '2026-08-24T12:00:00.000Z');
+    assert.equal(reparsed.frontmatter.resolutionReason, 'fixed in consumer');
+    assert.equal(reparsed.frontmatter.resolutionPr, 'https://github.com/jpolvora/spec-memo/pull/100');
+    assert.equal(reparsed.frontmatter.verifiedAtSha, 'abc123def456');
+    assert.deepEqual(reparsed.frontmatter.resolutionHistory, parsed.frontmatter.resolutionHistory);
+
+    const absentStatus = `---
+id: trap-ac9-schema-default
+kind: trap
+project: proj-ac9
+created: 2026-08-23T12:00:00.000Z
+updated: 2026-08-24T12:00:00.000Z
+---
+Legacy body without status.
+`;
+    const defaulted = parseRecord(absentStatus);
+    assert.equal(defaulted.frontmatter.status, 'active');
+  });
+
+  it('AC9: importer accepts resolved records and normalizes legacy unknown or absent statuses to active', async () => {
+    const memoryDir = path.join(tempProject, 'memory');
+    const specsDir = path.join(tempProject, '.agents', 'specs');
+    fs.mkdirSync(memoryDir, { recursive: true });
+    fs.mkdirSync(specsDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(memoryDir, 'trap-ac9-import-resolved.md'),
+      `---
+id: trap-ac9-import-resolved
+title: AC9 imported resolved trap
+status: resolved
+resolvedAt: 2026-08-24T12:00:00.000Z
+resolutionReason: imported fixed trap
+resolutionPr: https://github.com/jpolvora/spec-memo/pull/101
+verifiedAtSha: cafebabe
+pathPatterns:
+  - src/ac9/resolved/**
+---
+
+## DO NOT
+Imported resolved body.
+`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(memoryDir, 'trap-ac9-import-unknown.md'),
+      `---
+id: trap-ac9-import-unknown
+title: AC9 imported unknown status
+status: mystery-legacy
+pathPatterns:
+  - src/ac9/unknown/**
+---
+
+Legacy unknown status body zzz.
+`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(memoryDir, 'trap-ac9-import-absent.md'),
+      `---
+id: trap-ac9-import-absent
+title: AC9 imported absent status
+pathPatterns:
+  - src/ac9/absent/**
+---
+
+Legacy absent status body qqq.
+`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(specsDir, 'spec-ac9-import-resolved.spec.md'),
+      `---
+id: spec-ac9-import-resolved
+title: AC9 imported resolved spec
+status: resolved
+resolvedAt: 2026-08-24T12:00:00.000Z
+resolutionReason: spec fixed in consumer
+---
+
+# Specification — AC9 imported resolved spec
+`,
+      'utf8'
+    );
+
+    const result = await importWorkflowTree({ from: tempProject, vaultRoot: tempVault });
+    assert.equal(result.importedTrapsCount, 3);
+    assert.equal(result.importedSpecsCount, 1);
+
+    const importedResolved = await getRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'trap-ac9-import-resolved'
+    });
+    assert.ok(importedResolved, 'resolved imported trap must be readable');
+    assert.equal(importedResolved!.frontmatter.status, 'resolved');
+    assert.equal(importedResolved!.frontmatter.resolvedAt, '2026-08-24T12:00:00.000Z');
+    assert.equal(importedResolved!.frontmatter.resolutionReason, 'imported fixed trap');
+    assert.equal(importedResolved!.frontmatter.resolutionPr, 'https://github.com/jpolvora/spec-memo/pull/101');
+    assert.equal(importedResolved!.frontmatter.verifiedAtSha, 'cafebabe');
+
+    const importedUnknown = await getRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'trap-ac9-import-unknown'
+    });
+    assert.ok(importedUnknown);
+    assert.equal(importedUnknown!.frontmatter.status, 'active');
+
+    const importedAbsent = await getRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'trap-ac9-import-absent'
+    });
+    assert.ok(importedAbsent);
+    assert.equal(importedAbsent!.frontmatter.status, 'active');
+
+    const importedSpec = await getRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'spec',
+      slug: 'spec-ac9-import-resolved'
+    });
+    assert.ok(importedSpec);
+    assert.equal(importedSpec!.frontmatter.status, 'resolved');
+    assert.equal(importedSpec!.frontmatter.resolvedAt, '2026-08-24T12:00:00.000Z');
+    assert.equal(importedSpec!.frontmatter.resolutionReason, 'spec fixed in consumer');
+  });
+
+  it('AC9: indexer and doctor accept resolved records without drift warnings or file rewrites', async () => {
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'trap-ac9-index-doctor',
+      allowDuplicate: true,
+      frontmatter: {
+        id: 'trap-ac9-index-doctor',
+        title: 'AC9 indexer and doctor resolved trap',
+        status: 'resolved',
+        resolvedAt: '2026-08-24T12:00:00.000Z',
+        resolutionReason: 'fixed in consumer',
+        resolutionPr: 'https://github.com/jpolvora/spec-memo/pull/102',
+        verifiedAtSha: 'deadbeef',
+        tags: ['ac9resolvedtoken']
+      },
+      body: 'ac9resolvedtoken body for indexer and doctor acceptance'
+    });
+
+    const db = openIndex(tempVault);
+    const row = db
+      .prepare('SELECT status FROM records_fts WHERE id = ?')
+      .get(trap.id) as { status?: string } | undefined;
+    assert.equal(row?.status, 'resolved', 'indexer must store resolved status in FTS');
+
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac9resolvedtoken',
+      status: 'resolved'
+    });
+    assert.deepEqual(
+      hits.map((h) => [h.id, h.status]),
+      [[trap.id, 'resolved']]
+    );
+
+    const before = fs.readFileSync(trap.path, 'utf8');
+    const doc = await runDoctor({ cwd: tempProject, vaultRoot: tempVault });
+    assert.equal(doc.fts.healthy, true);
+    assert.equal(doc.fts.consistent, true);
+    assert.deepEqual(doc.fts.missingIds || [], []);
+    assert.deepEqual(doc.fts.unexpectedIds || [], []);
+    assert.deepEqual(
+      doc.warnings.filter((w) => /drift/i.test(w)),
+      [],
+      `resolved record must not be flagged as drift; warnings: ${doc.warnings.join(' | ')}`
+    );
+    assert.deepEqual(
+      doc.warnings.filter((w) => /resolved|invalid.*status|unknown.*status/i.test(w)),
+      [],
+      `resolved record must not produce status warnings; warnings: ${doc.warnings.join(' | ')}`
+    );
+    assert.equal(
+      fs.readFileSync(trap.path, 'utf8'),
+      before,
+      'doctor must not rewrite a resolved record file'
+    );
   });
 });
 
