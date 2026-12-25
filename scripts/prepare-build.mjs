@@ -1,10 +1,11 @@
-// prepare: build for installs. GitHub (git) installs run `prepare` in a
-// fresh clone where devDependencies are not installed, so `tsc` is missing
-// and `npm run build` fails. When TypeScript is absent, install the pinned
-// devDependency tree inside the clone, build, then remove the installed
-// tree and restore lockfiles so the clone pacote packs contains only the
-// built `dist/` added. When TypeScript is present (local installs), just
-// build. Zero runtime deps: the fallback tree is build-time only.
+// prepare: build for installs. `dist/` is committed, so git installs
+// (where pacote's preparatory install cannot place TypeScript reliably)
+// skip the build entirely. When dist is absent (tarball/source contexts
+// without the committed output), build with the local TypeScript when
+// present; otherwise install the pinned devDependency tree inside the
+// package, build, then remove the installed tree and restore lockfiles
+// so the packed tree stays clean. Zero runtime deps: the fallback tree
+// is build-time only. Local development builds remain `npm run build`.
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -35,7 +36,9 @@ function run(bin, args) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-if (existsSync(path.join(root, 'node_modules', 'typescript', 'bin', 'tsc'))) {
+if (existsSync(path.join(root, 'dist', 'cli.js'))) {
+  console.log('prepare-build: dist/cli.js present, skipping build (committed output)');
+} else if (existsSync(path.join(root, 'node_modules', 'typescript', 'bin', 'tsc'))) {
   run(npmBin, ['run', 'build']);
 } else {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
