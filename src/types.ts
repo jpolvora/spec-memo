@@ -1387,7 +1387,9 @@ export type PromptAction =
   | 'activity_report'
   | 'derive_rules'
   | 'export_story'
-  | 'feedback';
+  | 'feedback'
+  | 'resolve'
+  | 'reactivate';
 
 export interface PaginatedResult<T> {
   total: number;
@@ -1429,6 +1431,11 @@ export interface PromptOptions {
   format?: string;
   feedback?: FeedbackType;
   comment?: string;
+  kind?: RecordKind;
+  slug?: string;
+  reason?: string;
+  pr?: string;
+  commit?: string;
   handoff?: HandoffPayload;
   objective?: string;
   shared?: boolean;

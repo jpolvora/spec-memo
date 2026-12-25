@@ -813,6 +813,8 @@ Actions (prompt):
   session-end|end     Complete a session (--summary, --pr, --deliverables)
   export|export-story Export session intent story (--output path outside product tree)
   derive-rules        Scan prompts for AI rule candidates (--save-traps, --promote)
+  resolve <id>        Mark a record resolved (--reason, --pr, --commit proof; mirrors memo resolve)
+  reactivate <id>     Return a resolved record to active (mirrors memo reactivate)
   activity|activity-report  Timesheet / invoicing report
 
 Preferred IDE vocabulary (free string): cursor, vscode, claude, gemini, antigravity, opencode, codex, pi, terminal, generic
@@ -4107,14 +4109,16 @@ async function runCliInner(
           export_story: 'export_story',
           'export-story': 'export_story',
           export: 'export_story',
-          feedback: 'feedback'
+          feedback: 'feedback',
+          resolve: 'resolve',
+          reactivate: 'reactivate'
         };
 
         if (pos0 && ACTION_MAP[pos0]) {
           payload.action = ACTION_MAP[pos0];
           const rest = parsed.positionals.slice(1);
           if (rest.length > 0) {
-            if (payload.action === 'get') {
+            if (payload.action === 'get' || payload.action === 'resolve' || payload.action === 'reactivate') {
               payload.id = rest[0];
             } else if (payload.action === 'search' && !payload.query) {
               payload.query = rest.join(' ');
@@ -4142,7 +4146,7 @@ async function runCliInner(
         payload.taskSlug = String(payload['task-slug']);
         delete payload['task-slug'];
       }
-      if (payload.slug && !payload.taskSlug) {
+      if (payload.slug && !payload.taskSlug && payload.action !== 'resolve' && payload.action !== 'reactivate') {
         payload.taskSlug = String(payload.slug);
         delete payload.slug;
       }
@@ -4155,7 +4159,7 @@ async function runCliInner(
         payload.body = String(payload.summary);
         delete payload.summary;
       }
-      if (payload.pr) {
+      if (payload.pr && payload.action !== 'resolve') {
         const prUrl = String(payload.pr);
         const existing = Array.isArray(payload.deliverables) ? payload.deliverables : [];
         payload.deliverables = [...existing, { type: 'pr', url: prUrl, title: prUrl }];
