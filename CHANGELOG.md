@@ -1,5 +1,10 @@
 # Changelog
 
+### [2026-12-25 10:51] Agent: opencode
+- **Prompt**: Execute the SDW migration plan: replace the retired ws-* dev harness with SDW and relocate ws-memo/ws-session-tracking to skills/
+- **Done**: Installed current 18 sdw-* skills consumer-local, synced and adapted .sdw/config.json for spec-memo, repaired spec 00001 to canonical format, authored spec 00002, seeded root CHANGELOG.md from retired .ws history, moved product skills to skills/ with installer/packaging source-path updates and patch bump to 0.38.2
+- **Result**: npm test 955/955 PASS; npm run build and check:site PASS; sdw-config/sdw-doctor PASS (consumer-local, 18/18); npm pack lists skills/ws-* only
+
 Append-only delivery history. New entries are added below this heading by `sdw-changelog`.
 
 ## Migrated history (.ws/CHANGELOG.md, pre-SDW)
