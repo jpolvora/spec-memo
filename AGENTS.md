@@ -109,12 +109,12 @@ Full matrix and ambiguity handling: `.agents/skills/sdw-router/SKILL.md` § Rout
 Node.js 22.20+ (`nvm use` per `.nvmrc`); all tests use the native `node:test` runner. For nested test invocations, unset inherited `NODE_TEST_CONTEXT` first.
 
 ```bash
-npm run build    # typecheck + build TypeScript to dist/
+npm run compile    # typecheck + build TypeScript to dist/
 npm run watch    # continuous watch during development
 npm test         # full pretest build + all suites
 ```
 
-Targeted suites (after `npm run build`):
+Targeted suites (after `npm run compile`):
 
 ```bash
 node --test dist/status-cmd.test.js        # status, live daemon probes, config inspection
@@ -169,7 +169,7 @@ Prefer MCP tools when the host exposes `spec-memo` / `user-spec-memo`; otherwise
 
 | Step | Do | Done when |
 |---|---|---|
-| 1. Verify | `npm run build` + `npm test` (full suite green; targeted suites for touched subsystems). Fix failures before any bump. | Full suite green |
+| 1. Verify | `npm run compile` + `npm test` (full suite green; targeted suites for touched subsystems). Fix failures before any bump. | Full suite green |
 | 2. Bump | **Required before PR.** Bump `package.json` version (semver per scope; feature = minor); keep lockfile/embedded versions consistent. | `package.json` version matches release intent |
 | 3. Docs + website | Update [`README.md`](README.md) (badge/line, Command & Tool Reference, operator deltas), align [`FEATURES.md`](FEATURES.md) — never claim unfinished work — and run `npm run check:site` so the website/living wiki match. | Docs and site reflect this version; `check:site` passes |
 | 4. Commit + push | Commit ship-scope changes by path (version, docs, code); push `feature/<slug>`. Specs of record may need `SKIP_MEMO_HOOK=1`. | Branch pushed; no uncommitted ship-scope files |

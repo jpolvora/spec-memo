@@ -14,12 +14,11 @@
     "skills/ws-session-tracking",
     "README.md"
   ],
-  "workspaces": [],
   "scripts": {
-    "prebuild": "node scripts/sync-skill-versions.mjs",
-    "build": "tsc && node scripts/copy-wiki-template.mjs",
+    "precompile": "node scripts/sync-skill-versions.mjs",
+    "compile": "tsc && node scripts/copy-wiki-template.mjs",
     "watch": "tsc -w",
-    "pretest": "npm run build",
+    "pretest": "npm run compile",
     "test": "node --test dist/**/*.test.js",
     "build:site": "node scripts/build-site.js",
     "check:site": "node scripts/build-site.js --check",

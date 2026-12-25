@@ -24,7 +24,7 @@ npm install -g github:jpolvora/spec-memo
 git clone https://github.com/jpolvora/spec-memo.git
 cd spec-memo
 npm install
-npm run build
+npm run compile
 npm link
 ```
 
@@ -39,11 +39,11 @@ When actively developing `spec-memo` or working from a local clone:
 ```bash
 cd /path/to/spec-memo
 npm install
-npm run build
+npm run compile
 npm link
 ```
 * **How it works:** npm creates a global symlink/shim (`memo` on Unix; `memo`, `memo.cmd`, `memo.ps1` on Windows) in your global npm prefix directory (e.g., `%AppData%\Roaming\npm` on Windows, `/usr/local/bin` or `~/.nvm/versions/node/<ver>/bin` on Linux/macOS).
-* **Live Rebuild Invariant:** The link points directly to `dist/cli.js`. Whenever you compile changes with `npm run build`, your global `memo` command reflects the latest code immediately without needing to re-link or re-install.
+* **Live Rebuild Invariant:** The link points directly to `dist/cli.js`. Whenever you compile changes with `npm run compile`, your global `memo` command reflects the latest code immediately without needing to re-link or re-install.
 
 ##### Option 2: Global Install from Local Path
 ```bash
@@ -345,7 +345,7 @@ From a source checkout:
 
 ```bash
 npm install
-npm run build
+npm run compile
 node dist/cli.js bootstrap
 # or: npm link  →  memo …
 ```
@@ -1053,7 +1053,7 @@ The status monitor and SSE listener answer browser well-known probes (`GET /favi
 
 **How do I make the `memo` command available on my PATH (Windows / Linux / macOS)?**
 
-Run `npm link` inside your `spec-memo` clone directory. This links the package bin (`"memo": "./dist/cli.js"`) to your npm global directory (e.g. `%AppData%\Roaming\npm` on Windows or `/usr/local/bin` on Linux). After running `npm run build`, `memo` is immediately accessible in any new terminal session without re-linking. See [Making `memo` Available Globally on PATH](#making-memo-available-globally-on-path-windows-linux-macos) for manual shim alternatives and PATH troubleshooting.
+Run `npm link` inside your `spec-memo` clone directory. This links the package bin (`"memo": "./dist/cli.js"`) to your npm global directory (e.g. `%AppData%\Roaming\npm` on Windows or `/usr/local/bin` on Linux). After running `npm run compile`, `memo` is immediately accessible in any new terminal session without re-linking. See [Making `memo` Available Globally on PATH](#making-memo-available-globally-on-path-windows-linux-macos) for manual shim alternatives and PATH troubleshooting.
 
 ---
 
