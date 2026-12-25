@@ -7,11 +7,12 @@ name: Agentic Code Review
 # repo Variables via GitHub UI (Settings → Secrets and variables → Actions →
 # Variables) or via gh client, and the next PR picks them up:
 #
-#   gh variable set AGENTIC_CODE_REVIEWERS_ENGINE --repo jpolvora/spec-memo --body "opencode"
-#   gh variable set AGENTIC_CODE_REVIEWERS_MODEL  --repo jpolvora/spec-memo --body "opencode-go/muse-spark-1.3-contributor"
-#   gh variable set AGENTIC_CODE_REVIEWERS_VARIANT --repo jpolvora/spec-memo --body "high"
+#   gh variable set AGENTIC_CODE_REVIEWERS_ENGINE --repo jpolvora/spec-memo --body "opencode-v2"
+#   gh variable set AGENTIC_CODE_REVIEWERS_MODEL  --repo jpolvora/spec-memo --body "opencode-go/beam-contributor"
+#   gh variable set AGENTIC_CODE_REVIEWERS_VARIANT --repo jpolvora/spec-memo --body "max"
 #
-# Engine examples: "opencode" (uses OPENCODE_API_KEY secret) or "cursor-sdk"
+# Engine examples: "opencode-v2" (OpenCode 2 CLI, uses OPENCODE_API_KEY secret),
+# "opencode" (legacy v1 CLI), or "cursor-sdk"
 # (uses CURSOR_API_KEY secret). Model/variant examples: see
 # https://github.com/jpolvora/agentic-code-reviewers (AGENTIC_CODE_REVIEWERS_MODEL
 # / _VARIANT; --engine/--model/--variant flags override env).
@@ -35,9 +36,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  REVIEW_ENGINE: ${{ vars.AGENTIC_CODE_REVIEWERS_ENGINE || 'opencode' }}
-  REVIEW_MODEL: ${{ vars.AGENTIC_CODE_REVIEWERS_MODEL || 'opencode-go/muse-spark-1.3-contributor' }}
-  REVIEW_VARIANT: ${{ vars.AGENTIC_CODE_REVIEWERS_VARIANT || 'high' }}
+  REVIEW_ENGINE: ${{ vars.AGENTIC_CODE_REVIEWERS_ENGINE || 'opencode-v2' }}
+  REVIEW_MODEL: ${{ vars.AGENTIC_CODE_REVIEWERS_MODEL || 'opencode-go/beam-contributor' }}
+  REVIEW_VARIANT: ${{ vars.AGENTIC_CODE_REVIEWERS_VARIANT || 'max' }}
 
 jobs:
   review:
@@ -114,7 +115,7 @@ jobs:
               echo "::error::REVIEW_ENGINE=${REVIEW_ENGINE} needs OPENCODE_API_KEY repository secret"
               exit 1
             fi
-            ENGINE_ARG="opencode"
+            ENGINE_ARG="${REVIEW_ENGINE}"
             export PATH="${HOME}/.opencode/bin:${PATH}"
           fi
           curl -fsSL https://raw.githubusercontent.com/jpolvora/agentic-code-reviewers/release/run.sh \
