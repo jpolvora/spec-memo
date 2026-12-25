@@ -946,6 +946,39 @@ describe('SQLite FTS5 Indexer and Search Engine', () => {
             assert.equal(archived[0]?.status, 'archived');
         }
     });
+    it('AC5 regression: includeInactive returns only active plus inactive statuses in every sort mode', async () => {
+        const statuses = ['active', 'resolved', 'archived', 'superseded', 'paused', 'shipped', 'completed'];
+        for (const status of statuses) {
+            await upsertRecord({
+                cwd: tempProject,
+                vaultRoot: tempVault,
+                kind: 'trap',
+                slug: `ac5r-${status}`,
+                allowDuplicate: true,
+                frontmatter: {
+                    id: `trap-ac5r-${status}`,
+                    title: `AC5R inactive boundary ${status}`,
+                    tags: ['ac5rtoken'],
+                    severity: 'medium',
+                    status,
+                    hits: 1,
+                    occurrences: 1,
+                    updated: '2026-12-04T00:00:00.000Z'
+                },
+                body: `ac5rtoken ${status} body`
+            });
+        }
+        for (const sort of ['relevance', 'updated', 'occurrences', 'hits']) {
+            const hits = searchIndex({
+                cwd: tempProject,
+                vaultRoot: tempVault,
+                query: 'ac5rtoken',
+                sort,
+                includeInactive: true
+            });
+            assert.deepEqual(hits.map((h) => h.id).sort(), ['trap-ac5r-active', 'trap-ac5r-archived', 'trap-ac5r-resolved', 'trap-ac5r-superseded'], `includeInactive ${sort} must exclude paused, shipped, and completed records`);
+        }
+    });
     it('AC5 negative: explicit status resolved returns resolved records without includeInactive', async () => {
         await seedAc5InactiveFixture();
         const hits = searchIndex({

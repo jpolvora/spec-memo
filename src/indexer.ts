@@ -659,7 +659,12 @@ export function searchIndex(options: SearchOptions): SearchHit[] {
   if (options.status) {
     clauses.push('status = ?');
     params.push(options.status);
-  } else if (!options.includeInactive) {
+  } else if (options.includeInactive) {
+    // Opt-in: active plus inactive only, matching the full-scan path.
+    const allowed = ['active', ...INACTIVE_RECORD_STATUSES];
+    clauses.push(`status IN (${allowed.map(() => '?').join(', ')})`);
+    params.push(...allowed);
+  } else {
     clauses.push(`status NOT IN (${INACTIVE_RECORD_STATUSES.map(() => '?').join(', ')})`);
     params.push(...INACTIVE_RECORD_STATUSES);
   }
