@@ -1,5 +1,10 @@
 # Changelog
 
+### [2026-12-25 10:56] Agent: opencode
+- **Prompt**: Update gh repo CI/CD PR actions to opencode-v2 with beam-contributor; check spec-driven-workflow repo to copy updated ideas
+- **Done**: Aligned agentic-code-review workflow with upstream SDW: SDW_CODE_REVIEW_* variables (opencode-v2, opencode-go/beam-contributor, max; legacy AGENTIC_* fallback), credentials-skip step, PR-context numeric/non-empty hardening, max-rounds/ref/SHA256 runner pinning, quota fast-fail detection, score-min 5, vendored sdw-* and .sdw runtime excludes, Node 22; set SDW repo variables and removed superseded AGENTIC_* variables
+- **Result**: Workflow YAML validates; PR #101 review reruns on push
+
 ### [2026-12-25 10:51] Agent: opencode
 - **Prompt**: Execute the SDW migration plan: replace the retired ws-* dev harness with SDW and relocate ws-memo/ws-session-tracking to skills/
 - **Done**: Installed current 18 sdw-* skills consumer-local, synced and adapted .sdw/config.json for spec-memo, repaired spec 00001 to canonical format, authored spec 00002, seeded root CHANGELOG.md from retired .ws history, moved product skills to skills/ with installer/packaging source-path updates and patch bump to 0.38.2
