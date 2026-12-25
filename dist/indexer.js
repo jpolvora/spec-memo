@@ -553,8 +553,11 @@ export function searchIndex(options) {
         params.push(...allowed);
     }
     else {
-        clauses.push(`status NOT IN (${INACTIVE_RECORD_STATUSES.map(() => '?').join(', ')})`);
-        params.push(...INACTIVE_RECORD_STATUSES);
+        // Default: active only, matching the full-scan path (occurrences/hits)
+        // and bootstrap gathering. Paused/shipped/completed records stay
+        // reachable through an explicit status filter.
+        clauses.push('status = ?');
+        params.push('active');
     }
     const rawQuery = (options.query || '').trim();
     const searchIntent = searchIntentForQuery(rawQuery);

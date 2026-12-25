@@ -141,7 +141,7 @@ node .agents/skills/sdw-spec/scripts/sdw_spec.cjs sync
 | Search default change | Ship the exclusion in a minor release with release notes; explicit status remains the escape hatch | Technically breaking for clients relying on unfiltered results, but no record becomes unreachable | Yes |
 | Resolution text safety | `resolveRecord` runs `assertNoSecrets` on reason, pr, and commit inputs and rejects secret-bearing text with nothing written | Reason is synced free text, unlike forget's system-generated writes; upsert already enforces the same gate | Yes |
 | Consumer skill routing | Both packaged skills carry resolve/reactivate instructions in the same change and reach consumers through `memo install-skills`; ws-memo owns trigger and routing guidance, ws-session-tracking mirrors the prompt action inventory | Maintainer direction: consumer agents only use the lifecycle if the skills they load route them to resolve instead of forget or purge | Yes |
-| Predicate scope for other statuses | paused, shipped, and completed keep their current default treatment outside the inactive set | Narrowest change that fixes the relevance-path leak without redefining other lifecycles | Yes |
+| Predicate scope for other statuses | Default search is active-only in every sort mode; paused, shipped, and completed stay reachable via an explicit status filter | Release review convergence (PR #104) aligned the FTS relevance/updated default with the pre-existing active-only full-scan and bootstrap defaults so one predicate governs every surface | Yes |
 
 ## Definition of Ready (DoR)
 

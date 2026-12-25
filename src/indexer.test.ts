@@ -1117,6 +1117,18 @@ describe('SQLite FTS5 Indexer and Search Engine', () => {
     }
 
     for (const sort of ['relevance', 'updated', 'occurrences', 'hits'] as const) {
+      const defaults = searchIndex({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        query: 'ac5rtoken',
+        sort
+      });
+      assert.deepEqual(
+        defaults.map((h) => h.id).sort(),
+        ['trap-ac5r-active'],
+        `default ${sort} must return active records only`
+      );
+
       const hits = searchIndex({
         cwd: tempProject,
         vaultRoot: tempVault,
