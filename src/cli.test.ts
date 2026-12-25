@@ -2409,6 +2409,263 @@ describe('CLI resolve/reactivate and inactive search (spec 00100)', { concurrenc
       );
     });
   });
+
+  it('AC8: memo resolve twice succeeds as a no-op with a clear already-resolved message', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac8-resolve-twice',
+        frontmatter: {
+          id: 'trap-cli-ac8-resolve-twice',
+          title: 'CLI AC8 resolve twice',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI AC8 resolve twice body.'
+      });
+
+      const firstRun = await captureRunCli([
+        'resolve',
+        trap.id,
+        '--reason',
+        'fixed via CLI',
+        '--pr',
+        'https://github.com/jpolvora/spec-memo/pull/301',
+        '--commit',
+        'cafebabe',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(firstRun.code, 0, firstRun.errors);
+      const firstParsed = JSON.parse(firstRun.logs.trim());
+      assert.equal(firstParsed.id, trap.id);
+      assert.equal(firstParsed.status, 'resolved');
+      assert.notEqual(firstParsed.alreadyResolved, true);
+
+      const recAfterFirst = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(recAfterFirst);
+      assert.equal(recAfterFirst.frontmatter.status, 'resolved');
+      assert.equal(recAfterFirst.frontmatter.resolutionReason, 'fixed via CLI');
+      assert.equal(
+        recAfterFirst.frontmatter.resolutionPr,
+        'https://github.com/jpolvora/spec-memo/pull/301'
+      );
+      assert.equal(recAfterFirst.frontmatter.verifiedAtSha, 'cafebabe');
+      const snapshot = fs.readFileSync(trap.path, 'utf8');
+
+      const secondRun = await captureRunCli([
+        'resolve',
+        '--id',
+        trap.id,
+        '--reason',
+        'second attempt',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(secondRun.code, 0, secondRun.errors);
+      const secondParsed = JSON.parse(secondRun.logs.trim());
+      assert.equal(secondParsed.id, trap.id);
+      assert.equal(secondParsed.status, 'resolved');
+      assert.equal(secondParsed.alreadyResolved, true);
+      assert.match(String(secondParsed.message || ''), /already resolved/i);
+      assert.ok(String(secondParsed.message || '').includes(trap.id));
+      assert.equal(
+        fs.readFileSync(trap.path, 'utf8'),
+        snapshot,
+        'double resolve must not rewrite the resolved record'
+      );
+
+      const thirdRun = await captureRunCli([
+        'resolve',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(thirdRun.code, 0, thirdRun.errors);
+      assert.match(thirdRun.logs, /already resolved/i);
+      assert.ok(thirdRun.logs.includes(trap.id));
+      assert.equal(fs.readFileSync(trap.path, 'utf8'), snapshot);
+    });
+  });
+
+  it('AC8: memo reactivate twice succeeds as a no-op with a clear already-active message', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac8-reactivate-twice',
+        frontmatter: {
+          id: 'trap-cli-ac8-reactivate-twice',
+          title: 'CLI AC8 reactivate twice',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI AC8 reactivate twice body.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'fixed via CLI reactivate',
+        pr: 'https://github.com/jpolvora/spec-memo/pull/302',
+        commit: 'deadbeef'
+      });
+
+      const firstRun = await captureRunCli([
+        'reactivate',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(firstRun.code, 0, firstRun.errors);
+      const firstParsed = JSON.parse(firstRun.logs.trim());
+      assert.equal(firstParsed.id, trap.id);
+      assert.equal(firstParsed.status, 'active');
+      assert.notEqual(firstParsed.alreadyActive, true);
+      const snapshot = fs.readFileSync(trap.path, 'utf8');
+
+      const secondRun = await captureRunCli([
+        'reactivate',
+        '--kind',
+        'trap',
+        '--slug',
+        'cli-ac8-reactivate-twice',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(secondRun.code, 0, secondRun.errors);
+      const secondParsed = JSON.parse(secondRun.logs.trim());
+      assert.equal(secondParsed.id, trap.id);
+      assert.equal(secondParsed.status, 'active');
+      assert.equal(secondParsed.alreadyActive, true);
+      assert.match(String(secondParsed.message || ''), /already active/i);
+      assert.ok(String(secondParsed.message || '').includes(trap.id));
+      assert.equal(
+        fs.readFileSync(trap.path, 'utf8'),
+        snapshot,
+        'double reactivate must not rewrite the active record'
+      );
+
+      const thirdRun = await captureRunCli([
+        'reactivate',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(thirdRun.code, 0, thirdRun.errors);
+      assert.match(thirdRun.logs, /already active/i);
+      assert.ok(thirdRun.logs.includes(trap.id));
+      assert.equal(fs.readFileSync(trap.path, 'utf8'), snapshot);
+
+      const rec = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, 'active');
+      assert.equal(rec.frontmatter.resolvedAt, undefined);
+      assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
+    });
+  });
+
+  it('AC8: memo resolve and memo reactivate non-existent id error like forget and write nothing', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord } = await import('./store.js');
+      const existing = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac8-existing',
+        frontmatter: {
+          id: 'trap-cli-ac8-existing',
+          title: 'CLI AC8 existing seed',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI AC8 existing seed body.'
+      });
+      const beforeFiles = fs.readdirSync(path.dirname(existing.path)).sort();
+      const beforeContent = fs.readFileSync(existing.path, 'utf8');
+      const missingId = 'trap-cli-ac8-ghost';
+
+      const forgetRun = await captureRunCli([
+        'forget',
+        missingId,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(forgetRun.code, 1, 'forget on a missing id must exit 1');
+      const forgetParsed = JSON.parse(forgetRun.logs.trim());
+      assert.equal(forgetParsed.isError, true);
+      assert.equal(forgetParsed.error, `Record not found: ${missingId}`);
+
+      const resolveRun = await captureRunCli([
+        'resolve',
+        missingId,
+        '--reason',
+        'nope',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(resolveRun.code, 1, 'resolve on a missing id must exit 1');
+      assert.ok(
+        resolveRun.logs.trim().startsWith('{'),
+        `resolve --json must emit JSON error output, got: ${resolveRun.logs.trim()} ${resolveRun.errors.trim()}`
+      );
+      const resolveParsed = JSON.parse(resolveRun.logs.trim());
+      assert.equal(resolveParsed.isError, true);
+      assert.equal(resolveParsed.error, forgetParsed.error);
+
+      const reactivateRun = await captureRunCli([
+        'reactivate',
+        missingId,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(reactivateRun.code, 1, 'reactivate on a missing id must exit 1');
+      assert.ok(reactivateRun.logs.trim().startsWith('{'));
+      const reactivateParsed = JSON.parse(reactivateRun.logs.trim());
+      assert.equal(reactivateParsed.isError, true);
+      assert.equal(reactivateParsed.error, forgetParsed.error);
+
+      assert.deepEqual(fs.readdirSync(path.dirname(existing.path)).sort(), beforeFiles);
+      assert.equal(fs.readFileSync(existing.path, 'utf8'), beforeContent);
+      const tombstonesDir = path.join(tempVault, '.sync', 'tombstones');
+      if (fs.existsSync(tombstonesDir)) {
+        for (const file of fs.readdirSync(tombstonesDir)) {
+          assert.equal(
+            fs.readFileSync(path.join(tombstonesDir, file), 'utf8').includes(missingId),
+            false,
+            `no tombstone may be written for missing ${missingId}`
+          );
+        }
+      }
+    });
+  });
 });
 
 

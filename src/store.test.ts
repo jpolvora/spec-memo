@@ -1343,5 +1343,467 @@ describe('Store Engine (resolve/reactivate lifecycle, spec 00100)', () => {
     assert.equal(rec.frontmatter.status, 'active');
     assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
   });
+
+  it('AC7: above-threshold duplicate upsert reactivates a resolved trap, bumps occurrences, and surfaces reactivation', async () => {
+    const { resolveRecord } = await loadLifecycleStore();
+    const pathPatterns = ['src/db/*.ts'];
+    const body =
+      'Never leave sqlite wal lock handles open before unlink. Close database connection first.';
+    const original = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-recurrence-original',
+      frontmatter: {
+        id: 'trap-resolved-recurrence-original',
+        title: 'Close SQLite before unlink',
+        pathPatterns
+      },
+      body
+    });
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: original.id,
+      reason: 'fixed by closing DB before unlink',
+      pr: 'https://github.com/jpolvora/spec-memo/pull/201',
+      commit: 'deadbeef'
+    });
+    const resolvedFm = matter(fs.readFileSync(original.path, 'utf8')).data as Record<string, unknown>;
+    const resolvedAt = String(resolvedFm.resolvedAt);
+    assert.equal(resolvedFm.status, 'resolved');
+    assert.ok(!Number.isNaN(Date.parse(resolvedAt)));
+
+    const duplicate = (await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-recurrence-duplicate',
+      frontmatter: {
+        id: 'trap-resolved-recurrence-duplicate',
+        title: 'Close SQLite before unlink duplicate',
+        pathPatterns
+      },
+      body
+    })) as Awaited<ReturnType<typeof upsertRecord>> & { reactivated?: boolean };
+
+    assert.equal(
+      duplicate.id,
+      original.id,
+      'duplicate upsert must reactivate the resolved record instead of creating a shadow duplicate'
+    );
+    assert.equal(duplicate.recurrence, true);
+    assert.equal(duplicate.reactivated, true, 'upsert result must surface the reactivation');
+    assert.equal(duplicate.path, original.path);
+
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: original.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'active');
+    assert.equal(rec.frontmatter.occurrences, 2);
+    assert.equal(rec.frontmatter.resolvedAt, undefined);
+    assert.equal(rec.frontmatter.resolutionReason, undefined);
+    assert.equal(rec.frontmatter.resolutionPr, undefined);
+    assert.equal(rec.frontmatter.verifiedAtSha, 'deadbeef');
+    assert.ok(Array.isArray(rec.frontmatter.resolutionHistory));
+    assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
+    const historyEntry = rec.frontmatter.resolutionHistory![0];
+    assert.equal(historyEntry.resolvedAt, resolvedAt);
+    assert.equal(historyEntry.resolutionReason, 'fixed by closing DB before unlink');
+    assert.equal(historyEntry.resolutionPr, 'https://github.com/jpolvora/spec-memo/pull/201');
+    assert.equal(historyEntry.verifiedAtSha, 'deadbeef');
+    assert.equal(typeof historyEntry.reactivatedAt, 'string');
+    assert.ok(!Number.isNaN(Date.parse(String(historyEntry.reactivatedAt))));
+    assert.ok(Date.parse(String(historyEntry.reactivatedAt)) >= Date.parse(resolvedAt));
+
+    const shadow = await getRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: 'trap-resolved-recurrence-duplicate'
+    });
+    assert.equal(shadow, null, 'no shadow duplicate may be created');
+    assert.deepEqual(fs.readdirSync(path.dirname(original.path)), [path.basename(original.path)]);
+
+    const db = openIndex(tempVault);
+    const row = db
+      .prepare('SELECT status FROM records_fts WHERE id = ?')
+      .get(original.id) as { status?: string } | undefined;
+    assert.equal(row?.status, 'active', 'reactivated duplicate must reindex as active');
+  });
+
+  it('AC7 negative: below-threshold duplicate creates a new active trap and leaves the resolved trap untouched', async () => {
+    const { resolveRecord } = await loadLifecycleStore();
+    const pathPatterns = ['src/db/*.ts'];
+    const original = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-below-threshold-original',
+      frontmatter: {
+        id: 'trap-resolved-below-threshold-original',
+        title: 'Below threshold original',
+        pathPatterns
+      },
+      body: 'alpha bravo charlie delta echo foxtrot golf hotel india juliet'
+    });
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: original.id,
+      reason: 'fixed before recurrence',
+      pr: 'https://github.com/jpolvora/spec-memo/pull/202',
+      commit: 'abc123'
+    });
+    const beforeRaw = fs.readFileSync(original.path, 'utf8');
+
+    const nearMiss = (await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-below-threshold-new',
+      frontmatter: {
+        id: 'trap-resolved-below-threshold-new',
+        title: 'Below threshold new trap',
+        pathPatterns
+      },
+      body: 'kilo lima mike november oscar papa quebec romeo sierra tango'
+    })) as Awaited<ReturnType<typeof upsertRecord>> & { reactivated?: boolean };
+
+    assert.equal(nearMiss.id, 'trap-resolved-below-threshold-new');
+    assert.equal(nearMiss.recurrence, undefined);
+    assert.equal(nearMiss.reactivated, undefined);
+    assert.notEqual(nearMiss.path, original.path);
+
+    const resolved = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: original.id });
+    assert.ok(resolved);
+    assert.equal(resolved.frontmatter.status, 'resolved');
+    assert.equal(resolved.frontmatter.occurrences, 1);
+    assert.equal(resolved.frontmatter.resolutionReason, 'fixed before recurrence');
+    assert.equal(resolved.frontmatter.resolutionPr, 'https://github.com/jpolvora/spec-memo/pull/202');
+    assert.equal(resolved.frontmatter.verifiedAtSha, 'abc123');
+    assert.equal(typeof resolved.frontmatter.resolvedAt, 'string');
+    assert.equal(resolved.frontmatter.resolutionHistory, undefined);
+    assert.equal(
+      fs.readFileSync(original.path, 'utf8'),
+      beforeRaw,
+      'resolved trap must remain untouched below the overlap threshold'
+    );
+
+    const created = await getRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: 'trap-resolved-below-threshold-new'
+    });
+    assert.ok(created);
+    assert.equal(created.frontmatter.status, 'active');
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(original.path)).sort(),
+      ['resolved-below-threshold-new.md', 'resolved-below-threshold-original.md']
+    );
+  });
+
+  it('AC7: repeated above-threshold duplicate upsert increments occurrences without duplicating reactivation history', async () => {
+    const { resolveRecord } = await loadLifecycleStore();
+    const pathPatterns = ['src/cache/*.ts'];
+    const body =
+      'Never evict cache entries without flushing their pending writes. Await flush before delete.';
+    const original = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-repeated-recurrence',
+      frontmatter: {
+        id: 'trap-resolved-repeated-recurrence',
+        title: 'Repeated recurrence after reactivation',
+        pathPatterns
+      },
+      body
+    });
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: original.id,
+      reason: 'fixed cache flush ordering',
+      pr: 'https://github.com/jpolvora/spec-memo/pull/203',
+      commit: 'feedface'
+    });
+
+    const firstDuplicate = (await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-repeated-recurrence-1',
+      frontmatter: {
+        id: 'trap-resolved-repeated-recurrence-1',
+        title: 'Repeated recurrence duplicate one',
+        pathPatterns
+      },
+      body
+    })) as Awaited<ReturnType<typeof upsertRecord>> & { reactivated?: boolean };
+    assert.equal(firstDuplicate.id, original.id);
+    assert.equal(firstDuplicate.reactivated, true);
+
+    const secondDuplicate = (await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-repeated-recurrence-2',
+      frontmatter: {
+        id: 'trap-resolved-repeated-recurrence-2',
+        title: 'Repeated recurrence duplicate two',
+        pathPatterns
+      },
+      body
+    })) as Awaited<ReturnType<typeof upsertRecord>> & { reactivated?: boolean };
+
+    assert.equal(secondDuplicate.id, original.id);
+    assert.equal(secondDuplicate.recurrence, true);
+    assert.equal(secondDuplicate.reactivated, undefined);
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: original.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'active');
+    assert.equal(rec.frontmatter.occurrences, 3);
+    assert.equal(rec.frontmatter.resolutionReason, undefined);
+    assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
+    assert.deepEqual(fs.readdirSync(path.dirname(original.path)), [path.basename(original.path)]);
+  });
+
+  it('AC7 negative: secret-bearing duplicate upsert against a resolved trap rejects before reactivation', async () => {
+    const { resolveRecord } = await loadLifecycleStore();
+    const pathPatterns = ['src/queue/*.ts'];
+    const body = 'Never acknowledge queue messages before their handler transaction commits. Commit first.';
+    const original = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolved-secret-recurrence',
+      frontmatter: {
+        id: 'trap-resolved-secret-recurrence',
+        title: 'Secret duplicate against resolved trap',
+        pathPatterns
+      },
+      body
+    });
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: original.id,
+      reason: 'fixed queue ack ordering',
+      pr: 'https://github.com/jpolvora/spec-memo/pull/204',
+      commit: 'c0ffee'
+    });
+    const beforeRaw = fs.readFileSync(original.path, 'utf8');
+    const awsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+
+    await assert.rejects(
+      () =>
+        upsertRecord({
+          cwd: tempProject,
+          vaultRoot: tempVault,
+          kind: 'trap',
+          slug: 'resolved-secret-recurrence-duplicate',
+          frontmatter: {
+            id: 'trap-resolved-secret-recurrence-duplicate',
+            title: 'Secret duplicate against resolved trap two',
+            pathPatterns
+          },
+          body: `${body}\nkey=${awsKey}`
+        }),
+      /Safety violation: Secret detected/
+    );
+
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: original.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'resolved');
+    assert.equal(rec.frontmatter.occurrences, 1);
+    assert.equal(rec.frontmatter.resolutionReason, 'fixed queue ack ordering');
+    assert.equal(fs.readFileSync(original.path, 'utf8'), beforeRaw);
+  });
+
+  it('AC8: repeated resolveRecord is an idempotent no-op with a clear message and preserves first resolution metadata', async () => {
+    const { resolveRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac8-double-resolve',
+      frontmatter: {
+        id: 'trap-ac8-double-resolve',
+        title: 'AC8 double resolve',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Resolve twice must be a successful no-op.'
+    });
+    const first = await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'first fix',
+      pr: 'https://github.com/jpolvora/spec-memo/pull/301',
+      commit: 'cafebabe'
+    });
+    assert.equal(first.id, trap.id);
+    assert.equal(first.status, 'resolved');
+    assert.notEqual(first.alreadyResolved, true);
+    const snapshot = fs.readFileSync(trap.path, 'utf8');
+    const firstFm = matter(snapshot).data as Record<string, unknown>;
+    const resolvedAt = String(firstFm.resolvedAt);
+
+    const second = await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'second attempt',
+      pr: 'https://github.com/jpolvora/spec-memo/pull/302',
+      commit: 'feedface'
+    });
+    assert.equal(second.id, trap.id);
+    assert.equal(second.status, 'resolved');
+    assert.equal(second.alreadyResolved, true);
+    assert.equal(typeof second.message, 'string');
+    assert.match(String(second.message), /already resolved/i);
+    assert.ok(String(second.message).includes(trap.id));
+    assert.equal(
+      fs.readFileSync(trap.path, 'utf8'),
+      snapshot,
+      'double resolve must not rewrite the resolved record'
+    );
+
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'resolved');
+    assert.equal(rec.frontmatter.resolvedAt, resolvedAt);
+    assert.equal(rec.frontmatter.resolutionReason, 'first fix');
+    assert.equal(rec.frontmatter.resolutionPr, 'https://github.com/jpolvora/spec-memo/pull/301');
+    assert.equal(rec.frontmatter.verifiedAtSha, 'cafebabe');
+    assert.equal(rec.frontmatter.resolutionHistory, undefined);
+    assertNoTombstone(tempVault, trap.id);
+  });
+
+  it('AC8: repeated reactivateRecord is an idempotent no-op with a clear message and keeps one history cycle', async () => {
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac8-double-reactivate',
+      frontmatter: {
+        id: 'trap-ac8-double-reactivate',
+        title: 'AC8 double reactivate',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Reactivate twice must be a successful no-op.'
+    });
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'fixed once',
+      pr: 'https://github.com/jpolvora/spec-memo/pull/303',
+      commit: 'facefeed'
+    });
+    const first = await reactivateRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.equal(first.id, trap.id);
+    assert.equal(first.status, 'active');
+    assert.notEqual(first.alreadyActive, true);
+    const snapshot = fs.readFileSync(trap.path, 'utf8');
+
+    const second = await reactivateRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac8-double-reactivate'
+    });
+    assert.equal(second.id, trap.id);
+    assert.equal(second.status, 'active');
+    assert.equal(second.alreadyActive, true);
+    assert.equal(typeof second.message, 'string');
+    assert.match(String(second.message), /already active/i);
+    assert.ok(String(second.message).includes(trap.id));
+    assert.equal(
+      fs.readFileSync(trap.path, 'utf8'),
+      snapshot,
+      'double reactivate must not rewrite the active record'
+    );
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'active');
+    assert.equal(rec.frontmatter.resolvedAt, undefined);
+    assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
+
+    const activeSeed = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac8-already-active',
+      frontmatter: {
+        id: 'trap-ac8-already-active',
+        title: 'AC8 already active',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Never resolved record reactivated directly must be a no-op.'
+    });
+    const activeBefore = fs.readFileSync(activeSeed.path, 'utf8');
+    const activeNoOp = await reactivateRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: activeSeed.id
+    });
+    assert.equal(activeNoOp.id, activeSeed.id);
+    assert.equal(activeNoOp.status, 'active');
+    assert.equal(activeNoOp.alreadyActive, true);
+    assert.match(String(activeNoOp.message), /already active/i);
+    assert.equal(fs.readFileSync(activeSeed.path, 'utf8'), activeBefore);
+    const activeRec = await getRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: activeSeed.id
+    });
+    assert.ok(activeRec);
+    assert.equal(activeRec.frontmatter.resolutionHistory, undefined);
+  });
+
+  it('AC8: resolveRecord and reactivateRecord non-existent id errors match forgetRecord exactly and write nothing', async () => {
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const { forgetRecord } = await import('./store.js');
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac8-existing-seed',
+      frontmatter: {
+        id: 'trap-ac8-existing-seed',
+        title: 'AC8 existing seed',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Existing seed kept untouched by missing-id errors.'
+    });
+    const before = snapshotProjectMarkdown(tempVault);
+    const missingId = 'trap-ac8-ghost';
+    const captureError = async (fn: () => Promise<unknown>): Promise<string> => {
+      let message = '';
+      await assert.rejects(fn, (err: unknown) => {
+        assert.ok(err instanceof Error);
+        message = err.message;
+        return true;
+      });
+      return message;
+    };
+
+    const forgetMessage = await captureError(() =>
+      forgetRecord({ cwd: tempProject, vaultRoot: tempVault, id: missingId })
+    );
+    const resolveMessage = await captureError(() =>
+      resolveRecord({ cwd: tempProject, vaultRoot: tempVault, id: missingId, reason: 'nope' })
+    );
+    const reactivateMessage = await captureError(() =>
+      reactivateRecord({ cwd: tempProject, vaultRoot: tempVault, id: missingId })
+    );
+
+    assert.equal(forgetMessage, `Record not found: ${missingId}`);
+    assert.equal(resolveMessage, forgetMessage);
+    assert.equal(reactivateMessage, forgetMessage);
+    assert.deepEqual(snapshotProjectMarkdown(tempVault), before);
+    assertNoTombstone(tempVault, missingId);
+  });
 });
 
