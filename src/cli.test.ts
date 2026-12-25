@@ -2666,6 +2666,99 @@ describe('CLI resolve/reactivate and inactive search (spec 00100)', { concurrenc
       }
     });
   });
+
+  it('AC9: status monitor and canvas accept resolved records and expose resolved status', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, getRecord } = await import('./store.js');
+      const { createActivityBus } = await import('./activity.js');
+      const { startStatusServer } = await import('./status.js');
+      const { generateProjectGraph, startCanvasServer } = await import('./canvas.js');
+
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac9-resolved-consumer',
+        allowDuplicate: true,
+        frontmatter: {
+          id: 'trap-cli-ac9-resolved',
+          title: 'CLI AC9 resolved consumer record',
+          status: 'resolved',
+          resolvedAt: '2026-12-01T00:00:00.000Z',
+          resolutionReason: 'fixed in consumer',
+          resolutionPr: 'https://github.com/jpolvora/spec-memo/pull/103',
+          verifiedAtSha: 'feedface',
+          tags: ['cli-ac9-resolved-token']
+        },
+        body: 'cli-ac9-resolved-token body'
+      });
+      const stored = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(stored);
+      const projectId = String(stored!.frontmatter.project);
+
+      const graph = generateProjectGraph(tempVault, projectId);
+      const graphNode = graph.nodes.find((n) => n.id === trap.id);
+      assert.ok(graphNode, 'canvas graph must include resolved records');
+      assert.equal(graphNode!.status, 'resolved');
+
+      const savedTokens = {
+        auth: process.env.SPEC_MEMO_AUTH_TOKEN,
+        sse: process.env.SPEC_MEMO_SSE_TOKEN,
+        status: process.env.SPEC_MEMO_STATUS_TOKEN
+      };
+      delete process.env.SPEC_MEMO_AUTH_TOKEN;
+      delete process.env.SPEC_MEMO_SSE_TOKEN;
+      delete process.env.SPEC_MEMO_STATUS_TOKEN;
+      try {
+        const canvasServer = await startCanvasServer({
+          vaultRoot: tempVault,
+          port: 0,
+          host: '127.0.0.1'
+        });
+        try {
+          const canvasRes = await fetch(
+            `${canvasServer.url}/api/project/${encodeURIComponent(projectId)}/graph`
+          );
+          assert.equal(canvasRes.status, 200);
+          const canvasGraph = (await canvasRes.json()) as {
+            nodes: Array<{ id: string; status: string }>;
+          };
+          const httpNode = canvasGraph.nodes.find((n) => n.id === trap.id);
+          assert.ok(httpNode, 'canvas HTTP graph must include resolved records');
+          assert.equal(httpNode!.status, 'resolved');
+        } finally {
+          await canvasServer.close();
+        }
+
+        const bus = createActivityBus({ capacity: 50 });
+        const statusServer = await startStatusServer({
+          vaultRoot: tempVault,
+          port: 0,
+          host: '127.0.0.1',
+          activityBus: bus
+        });
+        try {
+          const recordsRes = await fetch(
+            `${statusServer.url}/api/records?project=${encodeURIComponent(projectId)}`
+          );
+          assert.equal(recordsRes.status, 200);
+          const payload = (await recordsRes.json()) as {
+            records: Array<{ id: string; status: string }>;
+          };
+          const item = payload.records.find((r) => r.id === trap.id);
+          assert.ok(item, 'status monitor records API must include resolved records');
+          assert.equal(item!.status, 'resolved');
+        } finally {
+          bus.close();
+          await statusServer.close();
+        }
+      } finally {
+        if (savedTokens.auth !== undefined) process.env.SPEC_MEMO_AUTH_TOKEN = savedTokens.auth;
+        if (savedTokens.sse !== undefined) process.env.SPEC_MEMO_SSE_TOKEN = savedTokens.sse;
+        if (savedTokens.status !== undefined) process.env.SPEC_MEMO_STATUS_TOKEN = savedTokens.status;
+      }
+    });
+  });
 });
 
 

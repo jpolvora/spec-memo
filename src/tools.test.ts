@@ -334,5 +334,26 @@ describe('Tool Definitions and Execution', () => {
       [['trap-tool-ac5-resolved', 'resolved']]
     );
   });
+
+  it('AC9: search tool definition status enum accepts resolved and the tool executes with it', async () => {
+    const searchSchema = TOOL_DEFINITIONS.search.inputSchema as {
+      properties?: { status?: { enum?: string[] } };
+    };
+    const statusEnum = searchSchema.properties?.status?.enum;
+    assert.ok(Array.isArray(statusEnum), 'search tool status filter must declare an enum');
+    assert.equal(
+      statusEnum.includes('resolved'),
+      true,
+      `search status enum must include resolved, got: ${statusEnum.join(',')}`
+    );
+
+    await seedToolAc5Fixture();
+    const explicitRes = await executeTool('search', { query: 'toolac5token', status: 'resolved' });
+    assert.equal(explicitRes.isError, undefined, 'resolved must be a valid search status argument');
+    assert.deepEqual(
+      (explicitRes.data as Array<{ id: string; status: string }>).map((h) => [h.id, h.status]),
+      [['trap-tool-ac5-resolved', 'resolved']]
+    );
+  });
 });
 

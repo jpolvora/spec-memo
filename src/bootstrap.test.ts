@@ -1006,5 +1006,38 @@ describe('Bootstrap Brief Engine', () => {
     assert.equal(serialized.includes('ac3preexistingresolvedbodytoken'), false);
     assert.equal(serialized.includes('ac3resolveddecisionbodytoken'), false);
   });
+
+  it('AC9: resolved spec with stale linkedPaths is not flagged as spec drift', async () => {
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'spec',
+      slug: 'ac9-resolved-spec-drift',
+      frontmatter: {
+        id: 'spec-ac9-resolved-drift',
+        title: 'AC9 resolved spec with stale proof',
+        status: 'resolved',
+        resolvedAt: '2026-12-01T00:00:00.000Z',
+        resolutionReason: 'spec fixed in consumer',
+        linkedPaths: ['src/dummy.ts'],
+        verifiedAtSha: 'old-commit-sha-000000000000000000000000'
+      },
+      body: 'Resolved spec body must not be drift-scanned'
+    });
+
+    const brief = await compileBootstrapBrief({
+      cwd: tempProject,
+      vaultRoot: tempVault
+    });
+
+    assert.equal(brief.drift, undefined);
+    assert.equal(
+      brief.notices.some((n) => n.includes('Spec drift detected')),
+      false,
+      `resolved spec must not emit drift notices; notices: ${brief.notices.join(' | ')}`
+    );
+    const serialized = JSON.stringify({ ...brief, budgetReport: undefined });
+    assert.equal(serialized.includes('spec-ac9-resolved-drift'), false);
+  });
 });
 
