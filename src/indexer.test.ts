@@ -872,6 +872,100 @@ describe('SQLite FTS5 Indexer and Search Engine', () => {
     });
     assert.equal(searchHits.filter((h) => h.id === sharedId).length, 1);
   });
+
+  const seedAc4InactiveFixture = async (): Promise<void> => {
+    const inactiveStatuses = ['resolved', 'archived', 'superseded'] as const;
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'ac4-active',
+      allowDuplicate: true,
+      frontmatter: {
+        id: 'trap-ac4-active',
+        title: 'AC4 filter token active',
+        tags: ['ac4filtertoken'],
+        severity: 'high',
+        status: 'active',
+        hits: 5,
+        occurrences: 2,
+        updated: '2026-12-01T00:00:00.000Z'
+      },
+      body: 'ac4filtertoken active body'
+    });
+    for (let i = 0; i < inactiveStatuses.length; i++) {
+      const status = inactiveStatuses[i];
+      await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: `ac4-${status}`,
+        allowDuplicate: true,
+        frontmatter: {
+          id: `trap-ac4-${status}`,
+          title: `AC4 filter token ${status}`,
+          tags: ['ac4filtertoken'],
+          severity: 'critical',
+          status,
+          hits: 90 - i,
+          occurrences: 90 - i,
+          updated: `2026-12-0${4 - i}T00:00:00.000Z`
+        },
+        body: `ac4filtertoken ${status} body`
+      });
+    }
+  };
+
+  it('AC4: default relevance search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'relevance'
+    });
+    assert.deepEqual(hits.map((h) => h.id), ['trap-ac4-active']);
+  });
+
+  it('AC4: default updated search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const withQuery = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'updated'
+    });
+    assert.deepEqual(withQuery.map((h) => h.id), ['trap-ac4-active']);
+
+    const withoutQuery = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      sort: 'updated'
+    });
+    assert.deepEqual(withoutQuery.map((h) => h.id), ['trap-ac4-active']);
+  });
+
+  it('AC4: default occurrences search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'occurrences'
+    });
+    assert.deepEqual(hits.map((h) => h.id), ['trap-ac4-active']);
+  });
+
+  it('AC4: default hits search excludes resolved, archived, and superseded records', async () => {
+    await seedAc4InactiveFixture();
+    const hits = searchIndex({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      query: 'ac4filtertoken',
+      sort: 'hits'
+    });
+    assert.deepEqual(hits.map((h) => h.id), ['trap-ac4-active']);
+  });
 });
 
 
