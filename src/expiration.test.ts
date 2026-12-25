@@ -12,7 +12,7 @@ import {
   isRecordActiveAt,
   applySearchExpirationFilter
 } from './expiration.js';
-import { upsertRecord, getRecord } from './store.js';
+import { upsertRecord, getRecord, resolveRecord } from './store.js';
 import { searchIndex, closeIndex } from './indexer.js';
 import { compileBootstrapBrief } from './bootstrap.js';
 import { runGc } from './curator.js';
@@ -285,5 +285,193 @@ describe('Record TTL expiration', () => {
     const data = (res as { data: Array<{ expired?: boolean }> }).data;
     assert.equal(data.length, 1);
     assert.equal(data[0].expired, true);
+  });
+
+  it('AC12: expiration filter keeps resolved records as retained history past expires_at', async () => {
+    const past = new Date(Date.now() - 86400000).toISOString();
+    const future = new Date(Date.now() + 86400000).toISOString();
+    const resolvedFm = {
+      id: 'trap-resolved-expiration-filter',
+      kind: 'trap' as const,
+      project: 'p',
+      status: 'resolved' as const,
+      created: past,
+      updated: past,
+      source: 'agent' as const,
+      expires_at: past,
+      resolvedAt: past
+    };
+    assert.deepEqual(
+      applySearchExpirationFilter(resolvedFm, { now: Date.now() }),
+      { include: true, expired: false },
+      'resolved records must stay included and not be flagged expired'
+    );
+    assert.deepEqual(
+      applySearchExpirationFilter(resolvedFm, { asOf: future }),
+      { include: true, expired: false },
+      'as-of queries must retain resolved history instead of expiring it'
+    );
+
+    const trap = await upsertRecord({
+      cwd: productRepo,
+      vaultRoot,
+      kind: 'trap',
+      slug: 'resolved-expired-search',
+      frontmatter: {
+        id: 'trap-resolved-expired-search',
+        title: 'Resolved expired search trap',
+        pathPatterns: ['src/resolved-search.ts'],
+        expires_at: past,
+        created: past,
+        updated: past
+      },
+      body: 'ac12resolvedexpirytoken retained history body'
+    });
+    await resolveRecord({
+      cwd: productRepo,
+      vaultRoot,
+      id: trap.id,
+      reason: 'issue fixed in consumer repo'
+    });
+
+    const defaultHits = searchIndex({
+      vaultRoot,
+      cwd: productRepo,
+      query: 'ac12resolvedexpirytoken'
+    });
+    assert.equal(defaultHits.length, 0, 'default search must still exclude inactive resolved records');
+
+    const explicitHits = searchIndex({
+      vaultRoot,
+      cwd: productRepo,
+      query: 'ac12resolvedexpirytoken',
+      status: 'resolved'
+    });
+    assert.equal(explicitHits.length, 1, 'explicit resolved status must recall retired history');
+    assert.equal(explicitHits[0].id, trap.id);
+    assert.notEqual(explicitHits[0].expired, true);
+
+    const includeHits = searchIndex({
+      vaultRoot,
+      cwd: productRepo,
+      query: 'ac12resolvedexpirytoken',
+      includeInactive: true
+    });
+    assert.equal(includeHits.length, 1, 'includeInactive must recall retired history');
+    assert.equal(includeHits[0].id, trap.id);
+  });
+
+  it('AC12: runGc never archives or purges resolved records on expired trap or scratch/review TTL', async () => {
+    const now = Date.now();
+    const past = new Date(now - 10 * 86400 * 1000).toISOString();
+
+    const resolvedTrap = await upsertRecord({
+      cwd: productRepo,
+      vaultRoot,
+      kind: 'trap',
+      slug: 'expiration-resolved-trap',
+      frontmatter: {
+        id: 'trap-expiration-resolved',
+        title: 'Expiration resolved trap',
+        pathPatterns: ['src/expiration-resolved.ts'],
+        expires_at: past,
+        created: past,
+        updated: past
+      },
+      body: 'Resolved trap history survives expiration.'
+    });
+    await resolveRecord({
+      cwd: productRepo,
+      vaultRoot,
+      id: resolvedTrap.id,
+      reason: 'fixed'
+    });
+
+    const resolvedScratch = await upsertRecord({
+      cwd: productRepo,
+      vaultRoot,
+      kind: 'scratch',
+      slug: 'expiration-resolved-scratch',
+      frontmatter: {
+        title: 'Expiration resolved scratch',
+        status: 'resolved' as const,
+        created: past,
+        updated: past,
+        expires_at: past
+      },
+      body: 'Resolved scratch history survives expiration.'
+    });
+    const resolvedReview = await upsertRecord({
+      cwd: productRepo,
+      vaultRoot,
+      kind: 'review',
+      slug: 'expiration-resolved-review',
+      frontmatter: {
+        title: 'Expiration resolved review',
+        status: 'resolved' as const,
+        created: past,
+        updated: past,
+        expires_at: past
+      },
+      body: 'Resolved review history survives expiration.'
+    });
+
+    const archiveControl = await upsertRecord({
+      cwd: productRepo,
+      vaultRoot,
+      kind: 'trap',
+      slug: 'expiration-active-trap-control',
+      frontmatter: {
+        title: 'Expiration active trap control',
+        pathPatterns: ['src/expiration-control.ts'],
+        expires_at: past,
+        created: past,
+        updated: past
+      },
+      body: 'Active expired trap control archives.'
+    });
+    const dry = await runGc({ cwd: productRepo, vaultRoot, dryRun: true, now });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.trapsArchivedCount, 1);
+
+    const live = await runGc({ cwd: productRepo, vaultRoot, dryRun: false, now });
+    assert.equal(live.trapsArchivedCount, 1);
+    const controlAfter = await getRecord({ cwd: productRepo, vaultRoot, id: archiveControl.id });
+    assert.equal(controlAfter?.frontmatter.status, 'archived');
+
+    for (const record of [resolvedTrap, resolvedScratch, resolvedReview]) {
+      const after = await getRecord({ cwd: productRepo, vaultRoot, id: record.id });
+      assert.ok(after, `resolved record ${record.id} must survive default gc`);
+      assert.equal(after!.frontmatter.status, 'resolved');
+      assert.equal(after!.frontmatter.archivedReason, undefined);
+      assert.equal(fs.existsSync(record.path), true);
+    }
+
+    const purgeControl = await upsertRecord({
+      cwd: productRepo,
+      vaultRoot,
+      kind: 'trap',
+      slug: 'expiration-active-purge-control',
+      frontmatter: {
+        title: 'Expiration active purge control',
+        pathPatterns: ['src/expiration-purge-control.ts'],
+        expires_at: past,
+        created: past,
+        updated: past
+      },
+      body: 'Active expired trap control purges.'
+    });
+    await runGc({ cwd: productRepo, vaultRoot, dryRun: false, purge: true, now });
+    assert.equal(
+      await getRecord({ cwd: productRepo, vaultRoot, id: purgeControl.id }),
+      null,
+      'active expired control must purge under --purge'
+    );
+    for (const record of [resolvedTrap, resolvedScratch, resolvedReview]) {
+      const after = await getRecord({ cwd: productRepo, vaultRoot, id: record.id });
+      assert.ok(after, `resolved record ${record.id} must survive gc --purge`);
+      assert.equal(after!.frontmatter.status, 'resolved');
+      assert.equal(fs.existsSync(record.path), true);
+    }
   });
 });

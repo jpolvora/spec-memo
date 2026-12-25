@@ -2759,6 +2759,110 @@ describe('CLI resolve/reactivate and inactive search (spec 00100)', { concurrenc
       }
     });
   });
+
+  it('AC11: general and subcommand help document memo resolve and memo reactivate lifecycle options', async () => {
+    const general = await captureRunCli(['--help']);
+    assert.equal(general.code, 0, general.errors);
+    assert.match(general.logs, /\bresolve\b/, 'general help must list resolve');
+    assert.match(general.logs, /\breactivate\b/, 'general help must list reactivate');
+
+    const resolveHelp = await captureRunCli(['resolve', '--help']);
+    assert.equal(resolveHelp.code, 0, resolveHelp.errors);
+    assert.ok(resolveHelp.logs.includes('Usage: memo resolve'));
+    assert.ok(resolveHelp.logs.includes('--reason'));
+    assert.ok(resolveHelp.logs.includes('--pr'));
+    assert.ok(resolveHelp.logs.includes('--commit'));
+
+    const reactivateHelp = await captureRunCli(['reactivate', '--help']);
+    assert.equal(reactivateHelp.code, 0, reactivateHelp.errors);
+    assert.ok(reactivateHelp.logs.includes('Usage: memo reactivate'));
+    assert.match(reactivateHelp.logs, /resolutionHistory/);
+  });
+
+  it('AC11: memo search --help documents the --include-inactive CLI flag', async () => {
+    const searchHelp = await captureRunCli(['search', '--help']);
+    assert.equal(searchHelp.code, 0, searchHelp.errors);
+    assert.ok(
+      searchHelp.logs.includes('--include-inactive'),
+      `search help must document --include-inactive, got:\n${searchHelp.logs}`
+    );
+    assert.match(searchHelp.logs, /inactive/i);
+    assert.match(searchHelp.logs, /resolved/i);
+  });
+
+  it('AC12: memo gc --dry-run names resolved records as retained history in text and JSON output', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord } = await import('./store.js');
+      const past = new Date(Date.now() - 10 * 86400 * 1000).toISOString();
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac12-resolved-retained',
+        frontmatter: {
+          id: 'trap-cli-ac12-resolved-retained',
+          title: 'CLI AC12 resolved retained trap',
+          pathPatterns: ['src/**/*.ts'],
+          expires_at: past,
+          created: past,
+          updated: past
+        },
+        body: 'Resolved trap must stay outside GC archive and purge.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'issue fixed in consumer repo'
+      });
+      const before = fs.readFileSync(trap.path, 'utf8');
+
+      const jsonRun = await captureRunCli([
+        'gc',
+        '--dry-run',
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(jsonRun.code, 0, jsonRun.errors);
+      const parsed = JSON.parse(jsonRun.logs.trim()) as {
+        dryRun: boolean;
+        resolvedRetainedCount?: number;
+        details?: { resolvedRetainedIds?: string[] };
+      };
+      assert.equal(parsed.dryRun, true);
+      assert.equal(parsed.resolvedRetainedCount, 1);
+      assert.ok(
+        Array.isArray(parsed.details?.resolvedRetainedIds),
+        'gc result details must name resolved retained ids'
+      );
+      assert.ok(parsed.details!.resolvedRetainedIds!.includes(trap.id));
+
+      const textRun = await captureRunCli([
+        'gc',
+        '--dry-run',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(textRun.code, 0, textRun.errors);
+      assert.match(textRun.logs, /resolved/i, 'gc dry-run text must mention resolved treatment');
+      assert.match(textRun.logs, /retain/i, 'gc dry-run text must say resolved records are retained');
+      assert.ok(
+        textRun.logs.includes(trap.id),
+        `gc dry-run text must name the resolved retained record ${trap.id}`
+      );
+
+      assert.equal(
+        fs.readFileSync(trap.path, 'utf8'),
+        before,
+        'gc dry-run must not modify the resolved record'
+      );
+    });
+  });
 });
 
 

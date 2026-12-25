@@ -355,5 +355,31 @@ describe('Tool Definitions and Execution', () => {
       [['trap-tool-ac5-resolved', 'resolved']]
     );
   });
+
+  it('AC11: search tool schema documents includeInactive and resolved status for inactive lifecycle', () => {
+    const searchSchema = TOOL_DEFINITIONS.search.inputSchema as {
+      properties?: {
+        status?: { enum?: string[]; description?: string };
+        includeInactive?: { type?: string; description?: string };
+      };
+    };
+    const props = searchSchema.properties;
+    assert.ok(props?.includeInactive, 'search schema must declare includeInactive');
+    assert.equal(props!.includeInactive!.type, 'boolean');
+    assert.match(
+      String(props!.includeInactive!.description || ''),
+      /inactive/i,
+      'search includeInactive schema description must explain inactive records'
+    );
+    assert.match(
+      String(props!.includeInactive!.description || ''),
+      /resolved/i,
+      'search includeInactive schema description must name resolved records'
+    );
+    assert.ok(
+      props!.status?.enum?.includes('resolved'),
+      'search status schema enum must document resolved'
+    );
+  });
 });
 
