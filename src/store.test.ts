@@ -3,8 +3,59 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import matter from 'gray-matter';
 import { upsertRecord, getRecord } from './store.js';
-import { closeIndex } from './indexer.js';
+import { closeIndex, openIndex } from './indexer.js';
+
+type ResolveLifecycleOptions = Record<string, unknown>;
+type ResolveLifecycleResult = { id: string; status?: string; path?: string };
+type LifecycleStore = {
+  resolveRecord?: (options: ResolveLifecycleOptions) => Promise<ResolveLifecycleResult>;
+  reactivateRecord?: (options: ResolveLifecycleOptions) => Promise<ResolveLifecycleResult>;
+};
+
+async function loadResolveRecord(): Promise<NonNullable<LifecycleStore['resolveRecord']>> {
+  const mod = (await import('./store.js')) as unknown as LifecycleStore;
+  assert.equal(typeof mod.resolveRecord, 'function', 'resolveRecord must be exported from src/store.ts');
+  return mod.resolveRecord!;
+}
+
+async function loadLifecycleStore(): Promise<{
+  resolveRecord: NonNullable<LifecycleStore['resolveRecord']>;
+  reactivateRecord: NonNullable<LifecycleStore['reactivateRecord']>;
+}> {
+  const mod = (await import('./store.js')) as unknown as LifecycleStore;
+  assert.equal(typeof mod.resolveRecord, 'function', 'resolveRecord must be exported from src/store.ts');
+  assert.equal(typeof mod.reactivateRecord, 'function', 'reactivateRecord must be exported from src/store.ts');
+  return { resolveRecord: mod.resolveRecord!, reactivateRecord: mod.reactivateRecord! };
+}
+
+function assertNoTombstone(vaultRoot: string, id: string): void {
+  const tombstonesDir = path.join(vaultRoot, '.sync', 'tombstones');
+  if (!fs.existsSync(tombstonesDir)) return;
+  for (const file of fs.readdirSync(tombstonesDir)) {
+    const content = fs.readFileSync(path.join(tombstonesDir, file), 'utf8');
+    assert.equal(content.includes(id), false, `unexpected tombstone written for ${id}`);
+  }
+}
+
+function snapshotProjectMarkdown(vaultRoot: string): Record<string, string> {
+  const projectRoot = path.join(vaultRoot, 'projects');
+  const snapshot: Record<string, string> = {};
+  const walk = (dir: string): void => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.name.endsWith('.md')) {
+        snapshot[path.relative(vaultRoot, full)] = fs.readFileSync(full, 'utf8');
+      }
+    }
+  };
+  walk(projectRoot);
+  return snapshot;
+}
 
 describe('Store Engine (upsert and get)', () => {
   let tempVault: string;
@@ -840,6 +891,212 @@ describe('Store Engine (upsert and get)', () => {
     });
     assert.ok(rec);
     assert.deepEqual(rec!.frontmatter.pathPatterns, ['src/store.ts']);
+  });
+});
+
+describe('Store Engine (resolve/reactivate lifecycle, spec 00100)', () => {
+  let tempVault: string;
+  let tempProject: string;
+
+  beforeEach(() => {
+    tempVault = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-memo-resolve-vault-'));
+    tempProject = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-memo-resolve-proj-'));
+  });
+
+  afterEach(() => {
+    closeIndex();
+    fs.rmSync(tempVault, { recursive: true, force: true });
+    fs.rmSync(tempProject, { recursive: true, force: true });
+  });
+
+  it('AC1: resolveRecord marks an active trap resolved with proof metadata and keeps the file without a tombstone', async () => {
+    const resolveRecord = await loadResolveRecord();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolve-target',
+      frontmatter: {
+        id: 'trap-resolve-target',
+        title: 'Close SQLite DB before unlink',
+        pathPatterns: ['src/db/**/*.ts']
+      },
+      body: '## DO NOT\nLeave SQLite handles open before unlink.\n\n## INSTEAD DO\nCall closeIndex first.'
+    });
+    const reason = 'fixed by closing DB before unlink in consumer';
+    const pr = 'https://github.com/jpolvora/spec-memo/pull/101';
+    const commit = 'a1b2c3d4e5f6a7b8c9d0';
+
+    const result = await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason,
+      pr,
+      commit
+    });
+
+    assert.equal(result.id, trap.id);
+    assert.equal(result.status, 'resolved');
+    assert.ok(fs.existsSync(trap.path), 'resolveRecord must retain the record file');
+
+    const raw = fs.readFileSync(trap.path, 'utf8');
+    const parsed = matter(raw);
+    const fm = parsed.data as Record<string, unknown>;
+    assert.equal(fm.status, 'resolved');
+    assert.equal(typeof fm.resolvedAt, 'string');
+    assert.ok(!Number.isNaN(Date.parse(String(fm.resolvedAt))), 'resolvedAt must be an ISO timestamp');
+    assert.equal(fm.resolutionReason, reason);
+    assert.equal(fm.resolutionPr, pr);
+    assert.equal(fm.verifiedAtSha, commit);
+    assert.ok(parsed.content.includes('Leave SQLite handles open before unlink.'), 'record body must be preserved');
+    assertNoTombstone(tempVault, trap.id);
+  });
+
+  it('AC1: resolveRecord addresses an active record by kind and slug', async () => {
+    const resolveRecord = await loadResolveRecord();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolve-by-slug',
+      frontmatter: {
+        id: 'trap-resolve-by-slug',
+        title: 'Addressable by slug',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Resolve by kind plus slug.'
+    });
+
+    const result = await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'resolve-by-slug',
+      reason: 'fixed'
+    });
+
+    assert.equal(result.id, trap.id);
+    const fm = matter(fs.readFileSync(trap.path, 'utf8')).data as Record<string, unknown>;
+    assert.equal(fm.status, 'resolved');
+    assert.equal(fm.resolutionReason, 'fixed');
+  });
+
+  it('AC1: resolving a non-existent id errors exactly like forget with no file or tombstone written', async () => {
+    const { forgetRecord } = await import('./store.js');
+    await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'existing-trap',
+      frontmatter: {
+        id: 'trap-existing',
+        title: 'Existing trap',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Existing record must remain untouched by a failed resolve.'
+    });
+    const before = snapshotProjectMarkdown(tempVault);
+
+    let forgetMessage = '';
+    await assert.rejects(
+      () => forgetRecord({ cwd: tempProject, vaultRoot: tempVault, id: 'trap-ghost' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        forgetMessage = err.message;
+        return true;
+      }
+    );
+
+    const resolveRecord = await loadResolveRecord();
+    let resolveMessage = '';
+    await assert.rejects(
+      () => resolveRecord({ cwd: tempProject, vaultRoot: tempVault, id: 'trap-ghost', reason: 'nope' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        resolveMessage = err.message;
+        return true;
+      }
+    );
+
+    assert.match(resolveMessage, /Record not found: trap-ghost/);
+    assert.equal(resolveMessage, forgetMessage, 'resolve not-found error must match forget');
+    assert.deepEqual(snapshotProjectMarkdown(tempVault), before);
+    assertNoTombstone(tempVault, 'trap-ghost');
+  });
+
+  it('AC2: resolveRecord reindexes the resolved status and rebuilds compiled views', async () => {
+    const resolveRecord = await loadResolveRecord();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'reindex-resolve',
+      frontmatter: {
+        id: 'trap-reindex-resolve',
+        title: 'Reindex on resolve',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Reindex and recompile this record when resolved.'
+    });
+    const projectDir = path.dirname(path.dirname(trap.path));
+    const trapsViewPath = path.join(projectDir, 'TRAPS.md');
+    assert.match(fs.readFileSync(trapsViewPath, 'utf8'), /\*Total active traps: 1\*/);
+
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'fixed'
+    });
+
+    const db = openIndex(tempVault);
+    const row = db
+      .prepare('SELECT status FROM records_fts WHERE id = ?')
+      .get(trap.id) as { status?: string } | undefined;
+    assert.equal(row?.status, 'resolved', 'FTS index must be updated under the vault lock');
+
+    const view = fs.readFileSync(trapsViewPath, 'utf8');
+    assert.match(view, /\*Total active traps: 0\*/);
+    assert.match(view, /\[RESOLVED\]/);
+    assert.ok(view.includes(trap.id), 'compiled TRAPS.md must list the resolved trap as inactive');
+  });
+
+  it('AC2: reactivateRecord reindexes the record back to active and rebuilds compiled views', async () => {
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'reindex-reactivate',
+      frontmatter: {
+        id: 'trap-reindex-reactivate',
+        title: 'Reindex on reactivate',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Reindex and recompile this record when reactivated.'
+    });
+    const projectDir = path.dirname(path.dirname(trap.path));
+    const trapsViewPath = path.join(projectDir, 'TRAPS.md');
+    await resolveRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id, reason: 'fixed' });
+
+    const result = await reactivateRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id
+    });
+
+    assert.equal(result.id, trap.id);
+    assert.equal(result.status, 'active');
+    const db = openIndex(tempVault);
+    const row = db
+      .prepare('SELECT status FROM records_fts WHERE id = ?')
+      .get(trap.id) as { status?: string } | undefined;
+    assert.equal(row?.status, 'active', 'FTS index must record the reactivated status');
+    const view = fs.readFileSync(trapsViewPath, 'utf8');
+    assert.match(view, /\*Total active traps: 1\*/);
+    assert.ok(view.includes('## Active Traps'));
+    assert.equal(view.includes('[RESOLVED]'), false);
   });
 });
 
