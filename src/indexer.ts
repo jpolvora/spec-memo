@@ -29,6 +29,14 @@ import { inferSearchIntent, intentKindBoost, SearchIntent } from './retrieval-le
 
 const dbPool = new Map<string, Database.Database>();
 
+/** Statuses treated as inactive for default search: resolved plus archived plus superseded (spec 00100 AC4). */
+export const INACTIVE_RECORD_STATUSES: readonly RecordStatus[] = ['resolved', 'archived', 'superseded'];
+
+/** Shared inactive predicate for every search sort mode (spec 00100 AC4). */
+export function isInactiveRecordStatus(status: unknown): boolean {
+  return typeof status === 'string' && (INACTIVE_RECORD_STATUSES as readonly string[]).includes(status);
+}
+
 function searchIntentForQuery(query: string): SearchIntent {
   return inferSearchIntent(query);
 }
@@ -492,7 +500,15 @@ function searchIndexByFullScanRank(
       if (!kinds && !options.crossProject && !options.includeScratch && fm.kind === 'scratch') {
         continue;
       }
-      if (statusFilter && fm.status !== statusFilter) continue;
+      if (statusFilter) {
+        if (fm.status !== statusFilter) continue;
+      } else if (options.includeInactive) {
+        // Opt-in: active plus inactive; other statuses keep their prior excluded-by-default treatment.
+        if (fm.status !== 'active' && !isInactiveRecordStatus(fm.status)) continue;
+      } else if (fm.status !== 'active') {
+        // Default occurrences/hits keep the prior active-only treatment, which also excludes inactive.
+        continue;
+      }
       if (options.tags && options.tags.length > 0) {
         const tags = Array.isArray(fm.tags) ? fm.tags.map(String) : [];
         if (!options.tags.every((t) => tags.includes(t))) continue;
@@ -599,8 +615,7 @@ export function searchIndex(options: SearchOptions): SearchHit[] {
             ? options.kinds
             : sortMode === 'occurrences'
               ? (['trap'] as RecordKind[])
-              : defaultHitsKinds,
-        status: options.status ?? 'active'
+              : defaultHitsKinds
       },
       vaultRoot,
       targetProjectId,
@@ -644,6 +659,9 @@ export function searchIndex(options: SearchOptions): SearchHit[] {
   if (options.status) {
     clauses.push('status = ?');
     params.push(options.status);
+  } else if (!options.includeInactive) {
+    clauses.push(`status NOT IN (${INACTIVE_RECORD_STATUSES.map(() => '?').join(', ')})`);
+    params.push(...INACTIVE_RECORD_STATUSES);
   }
 
   const rawQuery = (options.query || '').trim();
