@@ -287,7 +287,7 @@ memo install-skills --scope global --host cursor,antigravity \
 # }
 ```
 
-`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `skills/ws-memo/` into the consumer's `.agents/skills/ws-memo/` remains a fallback. **Setup** of `specMemo.enabled` in workflow-skills consumers remains [`ws-spec-memo`](https://github.com/jpolvora/workflow-skills) — do not duplicate that bridge here.
+`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `skills/ws-memo/` into the consumer's `.agents/skills/ws-memo/` remains a fallback. **Setup** of the memory backend in SDW consumers remains `.sdw/config.json` `memory.backends.wsMemo` via `sdw-memory` — do not duplicate that bridge here.
 
 #### Optional agent lifecycle hooks
 
