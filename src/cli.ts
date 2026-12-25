@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { TOOL_DEFINITIONS, executeTool } from './tools.js';
-import { TOOL_NAMES, ToolName, MemoRecord } from './types.js';
+import { TOOL_NAMES, ToolName, MemoRecord, RecordKind } from './types.js';
 import { startMcpServer } from './mcp.js';
 import { runDoctor } from './doctor.js';
 import { formatCheckCaptureResult } from './capture-ignore.js';
@@ -17,7 +17,7 @@ import { startSseServer } from './server.js';
 import { startStatusServer } from './status.js';
 import { createActivityBus } from './activity.js';
 import { runShutdown, redactCommandForDisplay, type ShutdownScope } from './shutdown.js';
-import { backfillTrapRecurrence, listProjectRecords } from './store.js';
+import { backfillTrapRecurrence, listProjectRecords, reactivateRecord } from './store.js';
 import { aliasLayer, rankActiveTraps, occurrenceOf, lastSeenOf, applyTrapClassification } from './recurrence.js';
 import { resolveProjectIdentity } from './identity.js';
 import { runSetup } from './setup.js';
@@ -247,6 +247,7 @@ Core Memory Commands:
   upsert          Write or update a memory record (trap, decision, spec, etc.)
   append          Append a changelog or audit run event
   forget          Supersede or archive a memory record
+  reactivate      Return a resolved record to active status
   gc              Apply TTL, compact shipped plans, compact logs, rebuild FTS
   promote         Copy one record into the product repository
   check_version   Compare running version to npm latest (alias: check-version)
@@ -640,6 +641,22 @@ Options:
   --layer         Filter by closed layer enum
   --limit         Maximum traps to list (default 10)
   --backfill      Write layer, module, occurrences, lastSeen onto existing traps
+  --cwd           Product repository working directory
+  --vaultRoot     Override vault root directory
+  --json          Output result as JSON
+  -h, --help      Show this help message`);
+    return;
+  }
+
+  if (cmd === 'reactivate') {
+    console.log(`Usage: memo reactivate <id> [options]
+
+Return a resolved record to active status, clearing its active resolution
+fields while retaining the cycle in resolutionHistory. Not an MCP tool.
+
+Options:
+  --id            Record unique ID (or positional <id>)
+  --kind, --slug  Address the record by kind and slug instead of id
   --cwd           Product repository working directory
   --vaultRoot     Override vault root directory
   --json          Output result as JSON
@@ -3645,6 +3662,50 @@ async function runCliInner(
     return runInstallSkillsCommand(parsed);
   }
 
+  // Handle memo reactivate command (CLI-only; delegates to the store lifecycle)
+  if (parsed.command === 'reactivate') {
+    try {
+      if (isRemoteMode) {
+        throw new Error(
+          "Command 'reactivate' is not available in remote mode (data resides on remote daemon)."
+        );
+      }
+      const id =
+        (typeof parsed.options.id === 'string' ? parsed.options.id : undefined) ||
+        parsed.positionals[0];
+      const kind = (parsed.options.kind as string) || undefined;
+      const slug = (parsed.options.slug as string) || undefined;
+      if (!id && !(kind && slug)) {
+        throw new Error("Either 'id' or both 'kind' and 'slug' must be provided for reactivate");
+      }
+      const result = await reactivateRecord({
+        cwd: (parsed.options.cwd as string) || process.cwd(),
+        vaultRoot: (parsed.options.vaultRoot as string) || undefined,
+        projectId:
+          (parsed.options.projectId as string) || (parsed.options.project as string) || undefined,
+        id,
+        kind: kind as RecordKind | undefined,
+        slug
+      });
+      if (parsed.isJson) {
+        printJson(result);
+      } else if (result.alreadyActive && result.message) {
+        console.log(`[REACTIVATE] ${result.message}`);
+      } else {
+        console.log(`[REACTIVATE] Record ${result.id} reactivated`);
+      }
+      return 0;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (parsed.isJson) {
+        printJson({ isError: true, error: msg, code: 'REACTIVATE_ERROR' });
+      } else {
+        console.error(`Reactivate failed: ${msg}`);
+      }
+      return 1;
+    }
+  }
+
   if (TOOL_NAMES.includes(parsed.command as ToolName)) {
     const payload: Record<string, unknown> = { ...parsed.options };
     delete payload.help;
@@ -3715,6 +3776,15 @@ async function runCliInner(
       if (payload['include-expired'] === true || payload['include-expired'] === 'true') {
         payload.includeExpired = true;
         delete payload['include-expired'];
+      }
+      if (payload['include-inactive'] === true || payload['include-inactive'] === 'true') {
+        payload.includeInactive = true;
+      }
+      if (payload['include-inactive'] !== undefined) {
+        delete payload['include-inactive'];
+      }
+      if (payload.includeInactive === 'true') {
+        payload.includeInactive = true;
       }
       if (payload['as-of'] && !payload.asOf) {
         payload.asOf = String(payload['as-of']);

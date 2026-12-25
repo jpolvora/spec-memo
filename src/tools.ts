@@ -222,8 +222,8 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
         },
         status: {
           type: 'string',
-          enum: ['active', 'paused', 'shipped', 'superseded', 'archived'],
-          description: 'Filter by status (active, paused, shipped, superseded, archived)'
+          enum: ['active', 'paused', 'shipped', 'superseded', 'archived', 'resolved'],
+          description: 'Filter by status (active, paused, shipped, superseded, archived, resolved)'
         },
         tags: {
           type: 'array',
@@ -232,6 +232,7 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
         },
         path: { type: 'string', description: 'Match records whose pathPatterns cover this file path' },
         includeScratch: { type: 'boolean', description: 'Include scratch records (omitted by default)' },
+        includeInactive: { type: 'boolean', description: 'Include inactive records (resolved, archived, superseded; omitted by default)' },
         projectId: { type: 'string', description: 'Specific project ID to search' },
         crossProject: { type: 'boolean', description: 'Search across all bound projects in vault' },
         limit: { type: 'number', description: 'Maximum number of results to return' },
@@ -271,6 +272,7 @@ export const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
       tags: z.preprocess(preprocessJsonArray, z.array(z.string()).optional()),
       path: z.string().optional(),
       includeScratch: z.boolean().optional(),
+      includeInactive: z.boolean().optional(),
       projectId: z.string().optional(),
       crossProject: z.boolean().optional(),
       limit: z.number().int().positive().optional(),
