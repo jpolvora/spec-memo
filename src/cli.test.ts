@@ -2322,6 +2322,105 @@ describe('CLI resolve/reactivate and inactive search (spec 00100)', { concurrenc
     });
   });
 
+  it('AC13 (spec 00100): memo get of a resolved record keeps hit accounting and --include-inactive search manufactures no hits', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac13-resolved-hit',
+        frontmatter: {
+          id: 'trap-cli-ac13-resolved-hit',
+          title: 'CLI AC13 resolved hit accounting',
+          pathPatterns: ['src/cli/**'],
+          tags: ['cli-ac13-token']
+        },
+        body: 'cli-ac13-token resolved hit accounting body.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'fixed via CLI',
+        commit: 'abc1234'
+      });
+
+      const searchRun = await captureRunCli([
+        'search',
+        'cli-ac13-token',
+        '--include-inactive',
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(searchRun.code, 0, searchRun.errors);
+      const searchParsed = JSON.parse(searchRun.logs.trim()) as {
+        hits: Array<{ id: string; status: string; hits?: number; lastHit?: string | null }>;
+      };
+      const hit = searchParsed.hits.find((h) => h.id === trap.id);
+      assert.ok(hit, 'include-inactive search must return the resolved record');
+      assert.equal(hit!.status, 'resolved');
+      assert.equal(hit!.hits, 0);
+      assert.equal(hit!.lastHit, null);
+
+      const afterSearch = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(afterSearch);
+      assert.equal(afterSearch!.frontmatter.hits, undefined);
+      assert.equal(afterSearch!.frontmatter.lastHit, undefined);
+
+      const getRun = await captureRunCli([
+        'get',
+        trap.id,
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(getRun.code, 0, getRun.errors);
+      const getParsed = JSON.parse(getRun.logs.trim()) as {
+        frontmatter: {
+          status?: string;
+          hits?: number;
+          lastHit?: string;
+          resolutionReason?: string;
+        };
+      };
+      assert.equal(getParsed.frontmatter.status, 'resolved');
+      assert.equal(getParsed.frontmatter.hits, 1);
+      assert.match(String(getParsed.frontmatter.lastHit), /^\d{4}-\d{2}-\d{2}T/);
+      assert.equal(getParsed.frontmatter.resolutionReason, 'fixed via CLI');
+
+      const afterGet = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(afterGet);
+      assert.equal(afterGet!.frontmatter.hits, 1);
+
+      const searchAgain = await captureRunCli([
+        'search',
+        'cli-ac13-token',
+        '--include-inactive',
+        '--json',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault
+      ]);
+      assert.equal(searchAgain.code, 0, searchAgain.errors);
+      const searchAgainParsed = JSON.parse(searchAgain.logs.trim()) as {
+        hits: Array<{ id: string; hits?: number }>;
+      };
+      const hitAgain = searchAgainParsed.hits.find((h) => h.id === trap.id);
+      assert.ok(hitAgain);
+      assert.equal(hitAgain!.hits, 1);
+      const finalRecord = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(finalRecord);
+      assert.equal(finalRecord!.frontmatter.hits, 1);
+    });
+  });
+
   it('AC6: memo reactivate returns a resolved record to active and clears active resolution fields while retaining history', async () => {
     await withCliVault(async ({ tempVault, tempRepo }) => {
       const { upsertRecord, resolveRecord, getRecord } = await import('./store.js');
