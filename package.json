@@ -18,7 +18,7 @@
     "prebuild": "node scripts/sync-skill-versions.mjs",
     "build": "tsc && node scripts/copy-wiki-template.mjs",
     "watch": "tsc -w",
-    "prepare": "npm run build",
+    "prepare": "node scripts/prepare-build.mjs",
     "pretest": "npm run build",
     "test": "node --test dist/**/*.test.js",
     "build:site": "node scripts/build-site.js",
