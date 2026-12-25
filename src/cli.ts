@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { TOOL_DEFINITIONS, executeTool } from './tools.js';
-import { TOOL_NAMES, ToolName, MemoRecord } from './types.js';
+import { TOOL_NAMES, ToolName, MemoRecord, RecordKind } from './types.js';
 import { startMcpServer } from './mcp.js';
 import { runDoctor } from './doctor.js';
 import { formatCheckCaptureResult } from './capture-ignore.js';
@@ -17,7 +17,7 @@ import { startSseServer } from './server.js';
 import { startStatusServer } from './status.js';
 import { createActivityBus } from './activity.js';
 import { runShutdown, redactCommandForDisplay, type ShutdownScope } from './shutdown.js';
-import { backfillTrapRecurrence, listProjectRecords } from './store.js';
+import { backfillTrapRecurrence, listProjectRecords, reactivateRecord, resolveRecord } from './store.js';
 import { aliasLayer, rankActiveTraps, occurrenceOf, lastSeenOf, applyTrapClassification } from './recurrence.js';
 import { resolveProjectIdentity } from './identity.js';
 import { runSetup } from './setup.js';
@@ -247,6 +247,8 @@ Core Memory Commands:
   upsert          Write or update a memory record (trap, decision, spec, etc.)
   append          Append a changelog or audit run event
   forget          Supersede or archive a memory record
+  resolve         Mark a record resolved (issue fixed), retaining its history
+  reactivate      Return a resolved record to active status
   gc              Apply TTL, compact shipped plans, compact logs, rebuild FTS
   promote         Copy one record into the product repository
   check_version   Compare running version to npm latest (alias: check-version)
@@ -647,6 +649,41 @@ Options:
     return;
   }
 
+  if (cmd === 'resolve') {
+    console.log(`Usage: memo resolve <id> [options]
+
+Mark a record resolved (the underlying issue is fixed), retaining its file
+and resolution proof in frontmatter without writing a tombstone. Not an MCP tool.
+
+Options:
+  --id            Record unique ID (or positional <id>)
+  --kind, --slug  Address the record by kind and slug instead of id
+  --reason        Why the issue is fixed (resolutionReason)
+  --pr            Proof pull request URL (resolutionPr)
+  --commit        Fix commit SHA (verifiedAtSha)
+  --cwd           Product repository working directory
+  --vaultRoot     Override vault root directory
+  --json          Output result as JSON
+  -h, --help      Show this help message`);
+    return;
+  }
+
+  if (cmd === 'reactivate') {
+    console.log(`Usage: memo reactivate <id> [options]
+
+Return a resolved record to active status, clearing its active resolution
+fields while retaining the cycle in resolutionHistory. Not an MCP tool.
+
+Options:
+  --id            Record unique ID (or positional <id>)
+  --kind, --slug  Address the record by kind and slug instead of id
+  --cwd           Product repository working directory
+  --vaultRoot     Override vault root directory
+  --json          Output result as JSON
+  -h, --help      Show this help message`);
+    return;
+  }
+
   if (cmd === 'resume') {
     console.log(`Usage: memo resume [query] [options]
 
@@ -776,6 +813,8 @@ Actions (prompt):
   session-end|end     Complete a session (--summary, --pr, --deliverables)
   export|export-story Export session intent story (--output path outside product tree)
   derive-rules        Scan prompts for AI rule candidates (--save-traps, --promote)
+  resolve <id>        Mark a record resolved (--reason, --pr, --commit proof; mirrors memo resolve)
+  reactivate <id>     Return a resolved record to active (mirrors memo reactivate)
   activity|activity-report  Timesheet / invoicing report
 
 Preferred IDE vocabulary (free string): cursor, vscode, claude, gemini, antigravity, opencode, codex, pi, terminal, generic
@@ -810,7 +849,11 @@ ${tool.description}
 
 Properties:
 ${Object.entries(tool.inputSchema.properties)
-  .map(([prop, val]) => `  --${prop.padEnd(14)} ${(val as { description?: string }).description || ''}`)
+  .map(([prop, val]) => {
+    // AC11: document the kebab-case CLI spelling for the search inactive opt-in.
+    const flag = prop === 'includeInactive' ? 'include-inactive' : prop;
+    return `  --${flag.padEnd(14)} ${(val as { description?: string }).description || ''}`;
+  })
   .join('\n')}
 
 Options:
@@ -3645,6 +3688,108 @@ async function runCliInner(
     return runInstallSkillsCommand(parsed);
   }
 
+  // Handle memo resolve command (CLI-only; delegates to the store lifecycle)
+  if (parsed.command === 'resolve') {
+    try {
+      if (isRemoteMode) {
+        throw new Error(
+          "Command 'resolve' is not available in remote mode (data resides on remote daemon)."
+        );
+      }
+      const id =
+        (typeof parsed.options.id === 'string' ? parsed.options.id : undefined) ||
+        parsed.positionals[0];
+      const kind = (parsed.options.kind as string) || undefined;
+      const slug = (parsed.options.slug as string) || undefined;
+      if (!id && !(kind && slug)) {
+        throw new Error("Either 'id' or both 'kind' and 'slug' must be provided for resolve");
+      }
+      const reason =
+        (typeof parsed.options.reason === 'string' ? parsed.options.reason : undefined) ??
+        (typeof parsed.options.resolutionReason === 'string'
+          ? parsed.options.resolutionReason
+          : undefined);
+      const pr =
+        (typeof parsed.options.pr === 'string' ? parsed.options.pr : undefined) ??
+        (typeof parsed.options.resolutionPr === 'string' ? parsed.options.resolutionPr : undefined);
+      const commit =
+        (typeof parsed.options.commit === 'string' ? parsed.options.commit : undefined) ??
+        (typeof parsed.options.verifiedAtSha === 'string' ? parsed.options.verifiedAtSha : undefined);
+      const result = await resolveRecord({
+        cwd: (parsed.options.cwd as string) || process.cwd(),
+        vaultRoot: (parsed.options.vaultRoot as string) || undefined,
+        projectId:
+          (parsed.options.projectId as string) || (parsed.options.project as string) || undefined,
+        id,
+        kind: kind as RecordKind | undefined,
+        slug,
+        reason,
+        pr,
+        commit
+      });
+      if (parsed.isJson) {
+        printJson(result);
+      } else if (result.alreadyResolved && result.message) {
+        console.log(`[RESOLVE] ${result.message}`);
+      } else {
+        console.log(`[RESOLVE] Record ${result.id} resolved`);
+      }
+      return 0;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (parsed.isJson) {
+        printJson({ isError: true, error: msg, code: 'RESOLVE_ERROR' });
+      } else {
+        console.error(`Resolve failed: ${msg}`);
+      }
+      return 1;
+    }
+  }
+
+  // Handle memo reactivate command (CLI-only; delegates to the store lifecycle)
+  if (parsed.command === 'reactivate') {
+    try {
+      if (isRemoteMode) {
+        throw new Error(
+          "Command 'reactivate' is not available in remote mode (data resides on remote daemon)."
+        );
+      }
+      const id =
+        (typeof parsed.options.id === 'string' ? parsed.options.id : undefined) ||
+        parsed.positionals[0];
+      const kind = (parsed.options.kind as string) || undefined;
+      const slug = (parsed.options.slug as string) || undefined;
+      if (!id && !(kind && slug)) {
+        throw new Error("Either 'id' or both 'kind' and 'slug' must be provided for reactivate");
+      }
+      const result = await reactivateRecord({
+        cwd: (parsed.options.cwd as string) || process.cwd(),
+        vaultRoot: (parsed.options.vaultRoot as string) || undefined,
+        projectId:
+          (parsed.options.projectId as string) || (parsed.options.project as string) || undefined,
+        id,
+        kind: kind as RecordKind | undefined,
+        slug
+      });
+      if (parsed.isJson) {
+        printJson(result);
+      } else if (result.alreadyActive && result.message) {
+        console.log(`[REACTIVATE] ${result.message}`);
+      } else {
+        console.log(`[REACTIVATE] Record ${result.id} reactivated`);
+      }
+      return 0;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (parsed.isJson) {
+        printJson({ isError: true, error: msg, code: 'REACTIVATE_ERROR' });
+      } else {
+        console.error(`Reactivate failed: ${msg}`);
+      }
+      return 1;
+    }
+  }
+
   if (TOOL_NAMES.includes(parsed.command as ToolName)) {
     const payload: Record<string, unknown> = { ...parsed.options };
     delete payload.help;
@@ -3715,6 +3860,15 @@ async function runCliInner(
       if (payload['include-expired'] === true || payload['include-expired'] === 'true') {
         payload.includeExpired = true;
         delete payload['include-expired'];
+      }
+      if (payload['include-inactive'] === true || payload['include-inactive'] === 'true') {
+        payload.includeInactive = true;
+      }
+      if (payload['include-inactive'] !== undefined) {
+        delete payload['include-inactive'];
+      }
+      if (payload.includeInactive === 'true') {
+        payload.includeInactive = true;
       }
       if (payload['as-of'] && !payload.asOf) {
         payload.asOf = String(payload['as-of']);
@@ -3955,14 +4109,16 @@ async function runCliInner(
           export_story: 'export_story',
           'export-story': 'export_story',
           export: 'export_story',
-          feedback: 'feedback'
+          feedback: 'feedback',
+          resolve: 'resolve',
+          reactivate: 'reactivate'
         };
 
         if (pos0 && ACTION_MAP[pos0]) {
           payload.action = ACTION_MAP[pos0];
           const rest = parsed.positionals.slice(1);
           if (rest.length > 0) {
-            if (payload.action === 'get') {
+            if (payload.action === 'get' || payload.action === 'resolve' || payload.action === 'reactivate') {
               payload.id = rest[0];
             } else if (payload.action === 'search' && !payload.query) {
               payload.query = rest.join(' ');
@@ -3990,7 +4146,7 @@ async function runCliInner(
         payload.taskSlug = String(payload['task-slug']);
         delete payload['task-slug'];
       }
-      if (payload.slug && !payload.taskSlug) {
+      if (payload.slug && !payload.taskSlug && payload.action !== 'resolve' && payload.action !== 'reactivate') {
         payload.taskSlug = String(payload.slug);
         delete payload.slug;
       }
@@ -4003,7 +4159,7 @@ async function runCliInner(
         payload.body = String(payload.summary);
         delete payload.summary;
       }
-      if (payload.pr) {
+      if (payload.pr && payload.action !== 'resolve') {
         const prUrl = String(payload.pr);
         const existing = Array.isArray(payload.deliverables) ? payload.deliverables : [];
         payload.deliverables = [...existing, { type: 'pr', url: prUrl, title: prUrl }];
@@ -4226,6 +4382,10 @@ async function runCliInner(
         }
         if (g.plansArchivedCount != null && g.plansArchivedCount > 0) {
           console.log(`  Archived expired plans:        ${g.plansArchivedCount}`);
+        }
+        if ((g.resolvedRetainedCount || 0) > 0) {
+          const retainedIds = g.details?.resolvedRetainedIds || [];
+          console.log(`  Resolved records retained as history: ${g.resolvedRetainedCount}${retainedIds.length ? ` (${retainedIds.join(', ')})` : ''}`);
         }
         console.log(`  Compacted shipped plans:       ${g.compactedPlansCount}`);
         console.log(`  Compacted historical logs:     ${g.compactedLogsCount || 0}`);

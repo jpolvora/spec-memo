@@ -1,9 +1,10 @@
 ---
 name: ws-memo
-version: 0.38.2
+version: 0.39.0
 description: >-
   Route agent working memory through spec-memo MCP (11 tools) and matching CLI extras.
   Trigger on memo vault, bootstrap brief, upsert trap/decision/spec/plan, search vault,
+  resolve a fixed trap/issue as resolved, reactivate a resolved record, --include-inactive search,
   prompt history, session tracking, promote ADR, check version, install skills,
   memo doctor, rank traps, canvas, serve --sse, status monitor, import/export vault,
   sync-vault, uninstall/teardown, or host MCP wiring / deployment mode (local, hybrid, remote)
@@ -46,7 +47,7 @@ Standalone spec-memo hosts (no workflow-skills) use CLI `memo setup` for **host 
 |---|---|---|
 | **Domain Focus** | **Knowledge Continuity** (What the codebase learned) | **Execution Continuity** (What the agent did) |
 | **Primary Records** | `trap`, `decision`, `spec`, `plan`, `review`, `scratch` | `prompt`, `session`, `log` |
-| **Tool Surface** | `bootstrap`, `search`, `get`, `upsert`, `append`, `forget`, `gc`, `promote` | `prompt` (`record`, `session_start`, `session_end`, `activity_report`, `derive_rules`, `export_story`) |
+| **Tool Surface** | `bootstrap`, `search`, `get`, `upsert`, `append`, `forget`, `gc`, `promote` | `prompt` (`record`, `session_start`, `session_end`, `activity_report`, `derive_rules`, `export_story`, `resolve`, `reactivate`) |
 | **Lifecycle Touchpoint** | Injects anti-regression traps & active decisions into brief | Demarcates session boundaries, correlates git commits/PRs, transfers handoff batons |
 
 ---
@@ -160,10 +161,11 @@ memo bootstrap --path src/store/sqlite.ts --slug feature-auth --maxBytes 16384
 #### Parameter Specification
 - `query` (string, optional): Full-text search term or query string.
 - `kinds` (string[], optional): Filter by record kind. Allowed values: `["trap", "decision", "spec", "plan", "state", "log", "scratch", "review"]`. **Must be an array of strings.**
-- `status` (string, optional): Filter by status. Allowed: `"active"`, `"paused"`, `"shipped"`, `"superseded"`, `"archived"`.
+- `status` (string, optional): Filter by status. Allowed: `"active"`, `"paused"`, `"shipped"`, `"superseded"`, `"archived"`, `"resolved"`.
 - `tags` (string[], optional): Filter by tags. **Must be an array of strings.**
 - `path` (string, optional): Match records whose `pathPatterns` cover this path.
 - `includeScratch` (boolean, optional): Include `scratch` records (defaults to `false`).
+- `includeInactive` (boolean, optional): Include inactive records — `resolved`, `archived`, and `superseded` (defaults to `false`; an explicit `status` filter also returns them). CLI: `--include-inactive`.
 - `sort` (string, optional): `"relevance"` (default), `"occurrences"`, `"updated"`, or `"hits"`.
 - `hitIds` (string[], optional): Record ids to acknowledge as retrieval hits after search. **Bare search does not increment `hits`.**
 - `sessionId` (string, optional): Hit de-dupe when recording `hitIds` (reuse prompt `sessionId`).
@@ -341,6 +343,8 @@ memo append --event "Completed surgical delivery of auth slice"
 
 **Job:** Soft-archive (`status: "archived"`) or permanently purge a memory record.
 
+> **Fixed issue? Use `resolve`, not forget or purge.** When the underlying issue behind a trap (or decision/spec/plan) is fixed in the consumer repo, run `memo resolve --id <id> --reason "<what fixed it>" --commit <sha>` (or the `prompt` action `resolve`) instead of `forget`: the record becomes `resolved`, leaves the bootstrap brief and default search, and stays in the vault as retained history with its proof. Use `memo reactivate --id <id>` (prompt action `reactivate`) if the issue recurs. Reserve `forget`/purge for records being discarded, not fixed. Recall resolved history with `memo search <query> --include-inactive` or an explicit `status: "resolved"` filter.
+
 #### Parameter Specification
 - `id` (string, optional): Record ID to archive/purge.
 - `kind` (string, optional): Record kind (when using `kind` + `slug`).
@@ -386,6 +390,7 @@ memo forget --id scratch-temp-draft-notes --purge
 
 #### Pre-Flight Checklist
 - [ ] Recommended: run with `dryRun: true` first to inspect cleanup candidates before applying mutations.
+- Resolved records are retained history: `gc` never archives or purges them (even past `expires_at`), and dry-run output names them (`resolvedRetainedCount`, `details.resolvedRetainedIds`).
 
 #### MCP Calling Example
 ```json
@@ -518,7 +523,7 @@ memo install-skills --scope global --host cursor,antigravity \
 **Job:** Ingest prompt turns, track session lifecycles, query prompts, derive AI rules, export intent stories, and generate activity/invoicing reports.
 
 #### Parameter Specification
-- `action` (string, optional): `"record"`, `"list"`, `"get"`, `"search"`, `"session"`, `"session_start"`, `"session_end"`, `"activity_report"`, `"derive_rules"`, `"export_story"` (default: `"record"`).
+- `action` (string, optional): `"record"`, `"list"`, `"get"`, `"search"`, `"session"`, `"session_start"`, `"session_end"`, `"activity_report"`, `"derive_rules"`, `"export_story"`, `"resolve"`, `"reactivate"` (default: `"record"`). The `resolve` action marks a record resolved when its issue is fixed (optional `reason`, `pr`, `commit` proof); `reactivate` returns a resolved record to active. Both mirror the `memo resolve` / `memo reactivate` CLI subcommands — no extra MCP tool.
 - `body` (string, optional): Prompt content or work summary.
 - `id` (string, optional): Unique record ID.
 - `sessionId` (string, optional): Session correlation identifier.
@@ -581,6 +586,8 @@ These capabilities are available exclusively via the CLI binary (`memo <command>
 | `memo setup` | **Host/deployment only:** mode (`local`, `hybrid`, `remote`) & host MCP wiring (`cursor`, `vscode`, `opencode`, `antigravity`, `claude`, `generic`). Does **not** write workflow-skills `{sharedDir}/config.json` / `specMemo.*` — use `ws-spec-memo` for that. Flags: `--mode`, `--url`, `--host`, `--print-mcp`, `--write-mcp`, `--json`. |
 | `memo doctor` | Vault health, project identity, FTS5 integrity, and in-repo pollution scan. Flags: `--rebuild` (re-index FTS), `--fix` (delete forbidden in-repo files), `--json`. |
 | `memo rank` | Recurrence-ranked traps report by occurrence count. Flags: `--layer <name>`, `--limit <n>`, `--backfill`, `--json`. |
+| `memo resolve` | Mark a record resolved when its issue is fixed (retained history, no tombstone; also `prompt` action `resolve`). Flags: `--id` or positional id, `--kind`+`--slug`, `--reason`, `--pr`, `--commit`, `--cwd`, `--vaultRoot`, `--json`. |
+| `memo reactivate` | Return a resolved record to active, clearing active resolution fields into `resolutionHistory` (also `prompt` action `reactivate`). Flags: `--id` or positional id, `--kind`+`--slug`, `--cwd`, `--vaultRoot`, `--json`. |
 | `memo resume` | Opt-in continuation brief (CLI extra; not an MCP tool). Equals `bootstrap` with `continuation: true`. Injects optional `sessionResume`, handoff, and ≤3 traps. Flags: `[query]`, `--cwd`, `--path`, `--slug`, `--max-bytes`, `--session-id`, `--explain`, `--json`. |
 | `memo wiki` | Print or regenerate per-project vault wiki (`projects/{id}/WIKI.md`). Flags: `--project`, `--regenerate`, `--json`. Not available in remote mode. |
 | `memo canvas` | Launch graph visualizer dashboard (shortcut for `memo start canvas`, default port `3125`). Flags: `--port`, `--host`, `--project`. |

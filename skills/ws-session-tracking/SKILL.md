@@ -1,6 +1,6 @@
 ---
 name: ws-session-tracking
-version: 0.38.2
+version: 0.39.0
 description: >-
   Session-level deliverable and prompt intent tracking engine. Automatically correlates turn-level
   prompt instructions with git commits, PR deliverables, and task lifecycle boundaries.
@@ -39,7 +39,7 @@ managedBy: spec-memo
 |---|---|---|
 | **Domain Focus** | **Execution Continuity** (What the agent did) | **Knowledge Continuity** (What the codebase learned) |
 | **Primary Records** | `prompt`, `session`, `log` | `trap`, `decision`, `spec`, `plan`, `review`, `scratch` |
-| **Tool Surface** | `prompt` (`record`, `session_start`, `session_end`, `activity_report`, `derive_rules`, `export_story`) | `bootstrap`, `search`, `get`, `upsert`, `append`, `forget`, `gc`, `promote` |
+| **Tool Surface** | `prompt` (`record`, `session_start`, `session_end`, `activity_report`, `derive_rules`, `export_story`, `resolve`, `reactivate`) | `bootstrap`, `search`, `get`, `upsert`, `append`, `forget`, `gc`, `promote` |
 | **Lifecycle Touchpoint** | Ingests prompts, correlates PR/git deliverables, manages task handoffs | Injects traps & architecture decisions into brief, validates git boundaries |
 
 ---
@@ -74,7 +74,7 @@ Inspect if harness lifecycle hooks are active in the environment:
 
 ## 🛠️ Tool & CLI Usage
 
-Agents should use the 11th MCP tool `prompt` or the CLI commands `memo prompt`, `memo session`, and `memo activity`.
+Agents should use the 11th MCP tool `prompt` or the CLI commands `memo prompt`, `memo session`, and `memo activity`. The `prompt` action inventory also includes `resolve` and `reactivate` (mirroring `memo resolve` / `memo reactivate`) for marking a fixed trap resolved or restoring it when the issue recurs; when a tracked fix lands, resolve the trap instead of forgetting or purging it.
 
 ### 1. Ingest Prompt Turn
 

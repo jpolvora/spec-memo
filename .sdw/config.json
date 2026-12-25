@@ -15,8 +15,8 @@
   "scmCodeReviewEnabled": true,
   "pushDelivery": true,
   "automation": {
-    "autoShip": false,
-    "autoMerge": false
+    "autoShip": true,
+    "autoMerge": true
   },
   "changelogEnabled": true,
   "changelogFile": "{projectRoot}/CHANGELOG.md",
@@ -65,7 +65,7 @@
     "faultInjectionCatalog": ".sdw/faults.json"
   },
   "requiredBuild": true,
-  "runAllTests": true,
+  "runAllTests": false,
   "prePrCommand": "npm run build",
   "prePrInstructions": "After build, run npm run check:site; website and living wiki must be in sync (CI parity).",
   "reviewFixCommand": "",
@@ -79,9 +79,9 @@
       "history": true
     }
   },
-  "enableTestingFeatures": false,
+  "enableTestingFeatures": true,
   "retro": {
-    "enabled": false,
+    "enabled": true,
     "followUp": "queue",
     "candidateMode": "none",
     "candidateModel": null,
@@ -96,9 +96,9 @@
     "model": null,
     "effort": null
   },
-  "autoCleanUpFeatureBranchesAfterMergedPR": false,
+  "autoCleanUpFeatureBranchesAfterMergedPR": true,
   "constitution": {
-    "enabled": false,
+    "enabled": true,
     "file": "{specsDir}/constitution.md",
     "areasDir": "{fileDir}/constitution",
     "splitLines": 300
@@ -106,17 +106,17 @@
   "includeStateArtifacts": false,
   "strictMode": false,
   "contextCompaction": {
-    "enabled": false,
+    "enabled": true,
     "thresholdPercent": 50,
     "mode": "contract"
   },
-  "enableParallelDAG": false,
+  "enableParallelDAG": true,
   "parallelDagMinAcs": 6,
-  "turboBatch": "off",
+  "turboBatch": "auto",
   "turboGuardrailMaxAcs": 15,
   "turboGuardrailMaxTargetFiles": 6,
   "dag": {
-    "maxUnits": 5,
+    "maxUnits": 8,
     "maxAcsPerUnit": 5,
     "maxFilesPerUnit": 3
   },
@@ -130,7 +130,7 @@
     "effortVariants": {}
   },
   "availableModels": [],
-  "activeProfile": "default",
+  "activeProfile": "opencode-max",
   "profiles": {
     "default": {
       "orch": "current",

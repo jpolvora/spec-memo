@@ -131,6 +131,18 @@ export function applySearchExpirationFilter(
   fm: RecordFrontmatter,
   ctx: SearchExpirationContext
 ): { include: boolean; expired: boolean } {
+  // AC12: resolved records are retained history — never expired by expires_at/TTL.
+  // Time-travel (asOf) still honours the record not existing yet at that instant.
+  if (fm.status === 'resolved') {
+    if (ctx.asOf) {
+      const asOfMs = parseExpiresAt(ctx.asOf) ?? Date.parse(ctx.asOf);
+      const createdMs = Date.parse(String(fm.created || fm.updated || ''));
+      if (!Number.isNaN(asOfMs) && !Number.isNaN(createdMs) && createdMs > asOfMs) {
+        return { include: false, expired: false };
+      }
+    }
+    return { include: true, expired: false };
+  }
   const scratchDays = ctx.scratchDays ?? 7;
   const reviewDays = ctx.reviewDays ?? 14;
   const defaultDays = defaultTtlDaysForKind(fm.kind, scratchDays, reviewDays);

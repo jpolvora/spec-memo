@@ -574,3 +574,153 @@ describe('check_version and install_skills', () => {
   });
 });
 
+describe('AC11 documentation and packaged skill routing (spec 00100)', () => {
+  const root = getPackageRoot();
+
+  function assertDocumentedCommand(text: string, doc: string, command: string): void {
+    const documented =
+      new RegExp(`memo\\s+${command}\\b`).test(text) ||
+      text.includes('`' + command + '`') ||
+      new RegExp(`\\|\\s*${command}\\s*\\|`).test(text);
+    assert.ok(
+      documented,
+      `${doc} must document the ${command} command (memo ${command} or \`${command}\`)`
+    );
+  }
+
+  function assertWsMemoLifecycleGuidance(text: string, label: string): void {
+    assert.ok(text.includes('memo resolve'), `${label} must document memo resolve`);
+    assert.ok(text.includes('memo reactivate'), `${label} must document memo reactivate`);
+    assert.ok(text.includes('--include-inactive'), `${label} must document --include-inactive`);
+
+    const promptStart = text.indexOf('### 11. `prompt`');
+    assert.ok(promptStart >= 0, `${label} must keep the prompt tool section`);
+    const nextHeading = text.indexOf('\n## ', promptStart + 10);
+    const promptSection = text.slice(promptStart, nextHeading > -1 ? nextHeading : undefined);
+    assert.match(
+      promptSection,
+      /\bresolve\b/,
+      `${label} prompt action inventory must list resolve`
+    );
+    assert.match(
+      promptSection,
+      /\breactivate\b/,
+      `${label} prompt action inventory must list reactivate`
+    );
+
+    const forgetStart = text.indexOf('### 6. `forget`');
+    assert.ok(forgetStart >= 0, `${label} must keep the forget section`);
+    const forgetEnd = text.indexOf('### 7. `gc`', forgetStart);
+    assert.ok(forgetEnd > forgetStart, `${label} must keep the gc section after forget`);
+    const forgetSection = text.slice(forgetStart, forgetEnd);
+    assert.match(
+      forgetSection,
+      /\bresolve\b/i,
+      `${label} forget section must direct fixed issues to resolve instead of forget or purge`
+    );
+
+    assert.match(
+      text,
+      /(fixed[\s\S]{0,500}resolve|resolve[\s\S]{0,500}fixed)/i,
+      `${label} must trigger or route fixed trap/issue records to resolve`
+    );
+  }
+
+  function assertSessionSkillLifecycleInventory(text: string, label: string): void {
+    assert.match(
+      text,
+      /\bresolve\b/,
+      `${label} prompt action inventory must include resolve`
+    );
+    assert.match(
+      text,
+      /\breactivate\b/,
+      `${label} prompt action inventory must include reactivate`
+    );
+  }
+
+  it('README.md and FEATURES.md document resolve, reactivate, and --include-inactive', () => {
+    for (const doc of ['README.md', 'FEATURES.md']) {
+      const text = fs.readFileSync(path.join(root, doc), 'utf8');
+      assertDocumentedCommand(text, doc, 'resolve');
+      assertDocumentedCommand(text, doc, 'reactivate');
+      assert.ok(
+        text.includes('--include-inactive'),
+        `${doc} must document the --include-inactive search flag`
+      );
+    }
+  });
+
+  it('source packaged ws-memo and ws-session-tracking skills carry the resolution lifecycle guidance', () => {
+    const wsMemo = fs.readFileSync(path.join(root, 'skills', 'ws-memo', 'SKILL.md'), 'utf8');
+    const wsSession = fs.readFileSync(
+      path.join(root, 'skills', 'ws-session-tracking', 'SKILL.md'),
+      'utf8'
+    );
+    assertWsMemoLifecycleGuidance(wsMemo, 'skills/ws-memo/SKILL.md');
+    assertSessionSkillLifecycleInventory(
+      wsSession,
+      'skills/ws-session-tracking/SKILL.md'
+    );
+  });
+
+  it('memo install-skills routes the documented lifecycle to both consumer skills', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-memo-skills-ac11-'));
+    const productRoot = path.join(tmp, 'consumer');
+    fs.mkdirSync(productRoot, { recursive: true });
+    const gitDir = path.join(productRoot, '.git');
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gitDir, 'config'),
+      '[remote "origin"]\n\turl = https://github.com/example/consumer-ac11.git\n'
+    );
+    fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n');
+
+    try {
+      const result = await installSkills({
+        productRoot,
+        force: true,
+        packageRoot: root
+      });
+      assert.equal(result.installed.length, 2);
+      assert.equal(result.installed[0].skill, 'ws-memo');
+      assert.equal(result.installed[1].skill, 'ws-session-tracking');
+
+      const wsMemoPath = path.join(productRoot, '.agents', 'skills', 'ws-memo', 'SKILL.md');
+      const wsSessionPath = path.join(
+        productRoot,
+        '.agents',
+        'skills',
+        'ws-session-tracking',
+        'SKILL.md'
+      );
+      assert.ok(fs.existsSync(wsMemoPath), 'consumer ws-memo SKILL.md must be installed');
+      assert.ok(
+        fs.existsSync(wsSessionPath),
+        'consumer ws-session-tracking SKILL.md must be installed'
+      );
+
+      const installedWsMemo = fs.readFileSync(wsMemoPath, 'utf8');
+      const installedWsSession = fs.readFileSync(wsSessionPath, 'utf8');
+      assertWsMemoLifecycleGuidance(installedWsMemo, 'installed ws-memo/SKILL.md');
+      assertSessionSkillLifecycleInventory(
+        installedWsSession,
+        'installed ws-session-tracking/SKILL.md'
+      );
+
+      assert.equal(
+        installedWsMemo,
+        fs.readFileSync(path.join(root, 'skills', 'ws-memo', 'SKILL.md'), 'utf8'),
+        'installed ws-memo skill must match the packaged source'
+      );
+      assert.equal(
+        installedWsSession,
+        fs.readFileSync(path.join(root, 'skills', 'ws-session-tracking', 'SKILL.md'), 'utf8'),
+        'installed ws-session-tracking skill must match the packaged source'
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
