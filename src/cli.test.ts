@@ -2171,6 +2171,246 @@ describe('CLI start, stop, restart, and service shortcuts (spec 0065)', () => {
   });
 });
 
+describe('CLI resolve/reactivate and inactive search (spec 00100)', { concurrency: false }, () => {
+  async function withCliVault(
+    fn: (ctx: { tempVault: string; tempRepo: string }) => Promise<void>
+  ): Promise<void> {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-memo-cli-ac56-'));
+    const tempVault = path.join(tempDir, 'vault');
+    const tempRepo = path.join(tempDir, 'repo');
+    fs.mkdirSync(tempVault, { recursive: true });
+    fs.mkdirSync(path.join(tempRepo, '.git'), { recursive: true });
+    try {
+      await fn({ tempVault, tempRepo });
+    } finally {
+      closeIndex(tempVault);
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  async function captureRunCli(
+    args: string[]
+  ): Promise<{ code: number; logs: string; errors: string }> {
+    let logs = '';
+    let errors = '';
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...parts: unknown[]) => {
+      logs += parts.join(' ') + '\n';
+    };
+    console.error = (...parts: unknown[]) => {
+      errors += parts.join(' ') + '\n';
+    };
+    try {
+      const code = await runCli(args);
+      return { code, logs, errors };
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+  }
+
+  async function seedCliAc5Fixture(tempRepo: string, tempVault: string): Promise<void> {
+    const { upsertRecord } = await import('./store.js');
+    const fixture = [
+      { slug: 'cli-ac5-active', id: 'trap-cli-ac5-active', status: 'active' as const, updated: '2026-12-01T00:00:00.000Z' },
+      { slug: 'cli-ac5-resolved', id: 'trap-cli-ac5-resolved', status: 'resolved' as const, updated: '2026-12-02T00:00:00.000Z' },
+      { slug: 'cli-ac5-archived', id: 'trap-cli-ac5-archived', status: 'archived' as const, updated: '2026-12-03T00:00:00.000Z' }
+    ];
+    for (const item of fixture) {
+      await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: item.slug,
+        allowDuplicate: true,
+        frontmatter: {
+          id: item.id,
+          title: `CLI AC5 ${item.status}`,
+          status: item.status,
+          tags: ['cli-ac5-token'],
+          updated: item.updated
+        },
+        body: `cli-ac5-token ${item.status} body`
+      });
+    }
+  }
+
+  it('AC5: memo search --include-inactive returns resolved and archived records', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      await seedCliAc5Fixture(tempRepo, tempVault);
+
+      const defaultRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(defaultRun.code, 0, defaultRun.errors);
+      const defaultParsed = JSON.parse(defaultRun.logs.trim());
+      assert.deepEqual(
+        defaultParsed.hits.map((h: { id: string }) => h.id),
+        ['trap-cli-ac5-active']
+      );
+
+      const includeRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--include-inactive',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(includeRun.code, 0, includeRun.errors);
+      const includeParsed = JSON.parse(includeRun.logs.trim());
+      assert.deepEqual(
+        includeParsed.hits.map((h: { id: string }) => h.id).sort(),
+        ['trap-cli-ac5-active', 'trap-cli-ac5-archived', 'trap-cli-ac5-resolved']
+      );
+      const statusById = new Map(
+        includeParsed.hits.map((h: { id: string; status: string }) => [h.id, h.status])
+      );
+      assert.equal(statusById.get('trap-cli-ac5-resolved'), 'resolved');
+      assert.equal(statusById.get('trap-cli-ac5-archived'), 'archived');
+    });
+  });
+
+  it('AC5 negative: memo search explicit --status filters return resolved and archived records without --include-inactive', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      await seedCliAc5Fixture(tempRepo, tempVault);
+
+      const resolvedRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--status',
+        'resolved',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(resolvedRun.code, 0, resolvedRun.errors);
+      const resolvedParsed = JSON.parse(resolvedRun.logs.trim());
+      assert.deepEqual(
+        resolvedParsed.hits.map((h: { id: string }) => h.id),
+        ['trap-cli-ac5-resolved']
+      );
+
+      const archivedRun = await captureRunCli([
+        'search',
+        'cli-ac5-token',
+        '--status',
+        'archived',
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(archivedRun.code, 0, archivedRun.errors);
+      const archivedParsed = JSON.parse(archivedRun.logs.trim());
+      assert.deepEqual(
+        archivedParsed.hits.map((h: { id: string }) => h.id),
+        ['trap-cli-ac5-archived']
+      );
+    });
+  });
+
+  it('AC6: memo reactivate returns a resolved record to active and clears active resolution fields while retaining history', async () => {
+    await withCliVault(async ({ tempVault, tempRepo }) => {
+      const { upsertRecord, resolveRecord, getRecord } = await import('./store.js');
+      const trap = await upsertRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: 'cli-ac6-reactivate',
+        frontmatter: {
+          id: 'trap-cli-ac6-reactivate',
+          title: 'CLI AC6 reactivate',
+          pathPatterns: ['src/**/*.ts']
+        },
+        body: 'CLI reactivate body.'
+      });
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'fixed by CLI consumer',
+        pr: 'https://github.com/jpolvora/spec-memo/pull/102',
+        commit: 'feedface'
+      });
+
+      const firstRun = await captureRunCli([
+        'reactivate',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(firstRun.code, 0, firstRun.errors);
+      const firstParsed = JSON.parse(firstRun.logs.trim());
+      assert.equal(firstParsed.id, trap.id);
+      assert.equal(firstParsed.status, 'active');
+
+      let rec = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, 'active');
+      assert.equal(rec.frontmatter.resolvedAt, undefined);
+      assert.equal(rec.frontmatter.resolutionReason, undefined);
+      assert.equal(rec.frontmatter.resolutionPr, undefined);
+      assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
+      assert.equal(rec.frontmatter.resolutionHistory?.[0].resolutionReason, 'fixed by CLI consumer');
+      assert.equal(
+        rec.frontmatter.resolutionHistory?.[0].resolutionPr,
+        'https://github.com/jpolvora/spec-memo/pull/102'
+      );
+      assert.equal(typeof rec.frontmatter.resolutionHistory?.[0].reactivatedAt, 'string');
+
+      await resolveRecord({
+        cwd: tempRepo,
+        vaultRoot: tempVault,
+        id: trap.id,
+        reason: 'second fix by CLI consumer',
+        pr: 'https://github.com/jpolvora/spec-memo/pull/103',
+        commit: 'cafebabe'
+      });
+      const secondRun = await captureRunCli([
+        'reactivate',
+        '--id',
+        trap.id,
+        '--cwd',
+        tempRepo,
+        '--vaultRoot',
+        tempVault,
+        '--json'
+      ]);
+      assert.equal(secondRun.code, 0, secondRun.errors);
+      const secondParsed = JSON.parse(secondRun.logs.trim());
+      assert.equal(secondParsed.id, trap.id);
+      assert.equal(secondParsed.status, 'active');
+
+      rec = await getRecord({ cwd: tempRepo, vaultRoot: tempVault, id: trap.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, 'active');
+      assert.equal(rec.frontmatter.resolvedAt, undefined);
+      assert.equal(rec.frontmatter.resolutionReason, undefined);
+      assert.equal(rec.frontmatter.resolutionPr, undefined);
+      assert.deepEqual(
+        rec.frontmatter.resolutionHistory?.map((entry) => entry.resolutionReason),
+        ['fixed by CLI consumer', 'second fix by CLI consumer']
+      );
+    });
+  });
+});
+
 
 
 

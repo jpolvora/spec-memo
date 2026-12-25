@@ -283,5 +283,56 @@ describe('Tool Definitions and Execution', () => {
     assert.deepEqual(memo.frontmatter.pathPatterns, ['src/utils/security.ts']);
     assert.deepEqual(memo.frontmatter.linkedPaths, ['src/utils/security.ts']);
   });
+
+  const seedToolAc5Fixture = async (): Promise<void> => {
+    const fixture = [
+      { slug: 'tool-ac5-active', id: 'trap-tool-ac5-active', status: 'active' as const },
+      { slug: 'tool-ac5-resolved', id: 'trap-tool-ac5-resolved', status: 'resolved' as const },
+      { slug: 'tool-ac5-archived', id: 'trap-tool-ac5-archived', status: 'archived' as const }
+    ];
+    for (const item of fixture) {
+      const upsertRes = await executeTool('upsert', {
+        kind: 'trap',
+        slug: item.slug,
+        frontmatter: {
+          id: item.id,
+          title: `Tool AC5 ${item.status}`,
+          status: item.status,
+          tags: ['toolac5token'],
+          pathPatterns: [`src/ac5/${item.status}.ts`]
+        },
+        body: `toolac5token ${item.status} distinct body`
+      });
+      assert.equal(upsertRes.isError, undefined, `upsert ${item.id} failed`);
+    }
+  };
+
+  it('AC5: search tool includeInactive returns resolved and archived records', async () => {
+    await seedToolAc5Fixture();
+
+    const defaultRes = await executeTool('search', { query: 'toolac5token' });
+    assert.equal(defaultRes.isError, undefined);
+    assert.deepEqual(
+      (defaultRes.data as Array<{ id: string }>).map((h) => h.id),
+      ['trap-tool-ac5-active']
+    );
+
+    const includeRes = await executeTool('search', { query: 'toolac5token', includeInactive: true });
+    assert.equal(includeRes.isError, undefined);
+    assert.deepEqual(
+      (includeRes.data as Array<{ id: string }>).map((h) => h.id).sort(),
+      ['trap-tool-ac5-active', 'trap-tool-ac5-archived', 'trap-tool-ac5-resolved']
+    );
+  });
+
+  it('AC5 negative: search tool explicit status resolved returns resolved records without includeInactive', async () => {
+    await seedToolAc5Fixture();
+    const explicitRes = await executeTool('search', { query: 'toolac5token', status: 'resolved' });
+    assert.equal(explicitRes.isError, undefined);
+    assert.deepEqual(
+      (explicitRes.data as Array<{ id: string; status: string }>).map((h) => [h.id, h.status]),
+      [['trap-tool-ac5-resolved', 'resolved']]
+    );
+  });
 });
 

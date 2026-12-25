@@ -8,7 +8,14 @@ import { upsertRecord, getRecord } from './store.js';
 import { closeIndex, openIndex } from './indexer.js';
 
 type ResolveLifecycleOptions = Record<string, unknown>;
-type ResolveLifecycleResult = { id: string; status?: string; path?: string };
+type ResolveLifecycleResult = {
+  id: string;
+  status?: string;
+  path?: string;
+  alreadyActive?: boolean;
+  alreadyResolved?: boolean;
+  message?: string;
+};
 type LifecycleStore = {
   resolveRecord?: (options: ResolveLifecycleOptions) => Promise<ResolveLifecycleResult>;
   reactivateRecord?: (options: ResolveLifecycleOptions) => Promise<ResolveLifecycleResult>;
@@ -1097,6 +1104,244 @@ describe('Store Engine (resolve/reactivate lifecycle, spec 00100)', () => {
     assert.match(view, /\*Total active traps: 1\*/);
     assert.ok(view.includes('## Active Traps'));
     assert.equal(view.includes('[RESOLVED]'), false);
+  });
+
+  it('AC6: reactivateRecord clears active resolution fields and retains the resolved cycle in resolutionHistory', async () => {
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'reactivate-details',
+      frontmatter: {
+        id: 'trap-reactivate-details',
+        title: 'Reactivate clears resolution fields',
+        pathPatterns: ['src/db/**/*.ts']
+      },
+      body: '## DO NOT\nLeave SQLite handles open before unlink.\n\n## INSTEAD DO\nCall closeIndex first.'
+    });
+    const reason = 'fixed by closing DB before unlink in consumer';
+    const pr = 'https://github.com/jpolvora/spec-memo/pull/101';
+    const commit = 'a1b2c3d4e5f6a7b8c9d0';
+
+    await resolveRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id, reason, pr, commit });
+    const resolvedFm = matter(fs.readFileSync(trap.path, 'utf8')).data as Record<string, unknown>;
+    const resolvedAt = String(resolvedFm.resolvedAt);
+    assert.ok(!Number.isNaN(Date.parse(resolvedAt)), 'resolvedAt must be an ISO timestamp before reactivation');
+
+    const result = await reactivateRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.equal(result.id, trap.id);
+    assert.equal(result.status, 'active');
+
+    const raw = fs.readFileSync(trap.path, 'utf8');
+    const rawFm = matter(raw).data as Record<string, unknown>;
+    assert.equal(rawFm.status, 'active');
+    assert.equal('resolvedAt' in rawFm, false, 'resolvedAt must be cleared from frontmatter');
+    assert.equal('resolutionReason' in rawFm, false, 'resolutionReason must be cleared from frontmatter');
+    assert.equal('resolutionPr' in rawFm, false, 'resolutionPr must be cleared from frontmatter');
+    assert.equal(rawFm.verifiedAtSha, commit, 'fix SHA doubles as drift-verification SHA after reactivation');
+
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'active');
+    assert.equal(rec.frontmatter.resolvedAt, undefined);
+    assert.equal(rec.frontmatter.resolutionReason, undefined);
+    assert.equal(rec.frontmatter.resolutionPr, undefined);
+    assert.ok(Array.isArray(rec.frontmatter.resolutionHistory));
+    assert.equal(rec.frontmatter.resolutionHistory!.length, 1);
+    const entry = rec.frontmatter.resolutionHistory![0];
+    assert.equal(entry.resolvedAt, resolvedAt);
+    assert.equal(entry.resolutionReason, reason);
+    assert.equal(entry.resolutionPr, pr);
+    assert.equal(entry.verifiedAtSha, commit);
+    assert.equal(typeof entry.reactivatedAt, 'string');
+    assert.ok(!Number.isNaN(Date.parse(String(entry.reactivatedAt))), 'reactivatedAt must be an ISO timestamp');
+    assert.ok(
+      Date.parse(String(entry.reactivatedAt)) >= Date.parse(resolvedAt),
+      'reactivatedAt cannot precede resolvedAt'
+    );
+    assert.ok(rec.body.includes('Leave SQLite handles open before unlink.'), 'record body must be preserved');
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(trap.path)).filter((file) => file.endsWith('.md')),
+      [path.basename(trap.path)],
+      'reactivation must not create a duplicate record file'
+    );
+  });
+
+  it('AC6: repeated resolve/reactivate cycles append ordered history entries and repeated reactivate does not duplicate history', async () => {
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'multi-cycle-lifecycle',
+      frontmatter: {
+        id: 'trap-multi-cycle-lifecycle',
+        title: 'Multi cycle lifecycle trap',
+        pathPatterns: ['src/db/**/*.ts']
+      },
+      body: '## DO NOT\nReuse stale lifecycle history.\n\n## INSTEAD DO\nAppend each resolved cycle once.'
+    });
+
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'first fix',
+      pr: 'https://example.com/pr/1',
+      commit: 'commit-one'
+    });
+    const firstResolvedAt = String(
+      (matter(fs.readFileSync(trap.path, 'utf8')).data as Record<string, unknown>).resolvedAt
+    );
+    const firstReactivation = await reactivateRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.equal(firstReactivation.status, 'active');
+    const repeatedReactivation = await reactivateRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.equal(repeatedReactivation.status, 'active');
+    assert.equal(repeatedReactivation.alreadyActive, true);
+
+    let rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.ok(rec);
+    assert.equal(
+      rec.frontmatter.resolutionHistory?.length,
+      1,
+      'repeated reactivate must not append a second history entry'
+    );
+
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'second fix',
+      pr: 'https://example.com/pr/2',
+      commit: 'commit-two'
+    });
+    const secondResolvedRaw = matter(fs.readFileSync(trap.path, 'utf8')).data as Record<string, unknown>;
+    assert.equal(secondResolvedRaw.status, 'resolved');
+    const secondResolvedAt = String(secondResolvedRaw.resolvedAt);
+    const secondReactivation = await reactivateRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.equal(secondReactivation.status, 'active');
+
+    rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'active');
+    assert.equal(rec.frontmatter.resolvedAt, undefined);
+    assert.equal(rec.frontmatter.resolutionReason, undefined);
+    assert.equal(rec.frontmatter.resolutionPr, undefined);
+    const history = rec.frontmatter.resolutionHistory ?? [];
+    assert.equal(history.length, 2);
+    assert.deepEqual(history.map((entry) => entry.resolutionReason), ['first fix', 'second fix']);
+    assert.deepEqual(history.map((entry) => entry.resolutionPr), [
+      'https://example.com/pr/1',
+      'https://example.com/pr/2'
+    ]);
+    assert.deepEqual(history.map((entry) => entry.verifiedAtSha), ['commit-one', 'commit-two']);
+    assert.deepEqual(history.map((entry) => entry.resolvedAt), [firstResolvedAt, secondResolvedAt]);
+    for (const entry of history) {
+      assert.equal(typeof entry.reactivatedAt, 'string');
+      assert.ok(!Number.isNaN(Date.parse(String(entry.reactivatedAt))));
+    }
+    assert.ok(
+      Date.parse(String(history[1].reactivatedAt)) >= Date.parse(String(history[0].reactivatedAt)),
+      'history entries must stay in chronological order'
+    );
+  });
+
+  it('AC6: reactivateRecord handles a legacy resolved record with no resolution metadata and records the reactivation', async () => {
+    const { reactivateRecord } = await loadLifecycleStore();
+    const seed = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'legacy-seed',
+      frontmatter: {
+        id: 'trap-legacy-seed',
+        title: 'Legacy seed',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Seed record to locate the project traps directory.'
+    });
+    const trapsDir = path.dirname(seed.path);
+    const projectId = String(
+      (matter(fs.readFileSync(seed.path, 'utf8')).data as Record<string, unknown>).project
+    );
+    const legacyPath = path.join(trapsDir, 'legacy-resolved.md');
+    fs.writeFileSync(
+      legacyPath,
+      `---\nid: trap-legacy-resolved\nkind: trap\nproject: ${projectId}\nstatus: resolved\ncreated: 2025-01-01T00:00:00.000Z\nupdated: 2025-01-02T00:00:00.000Z\nsource: agent\ntitle: Legacy resolved trap\n---\n## DO NOT\nLegacy body.\n`,
+      'utf8'
+    );
+
+    const result = await reactivateRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: 'trap-legacy-resolved'
+    });
+    assert.equal(result.id, 'trap-legacy-resolved');
+    assert.equal(result.status, 'active');
+
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: 'trap-legacy-resolved' });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'active');
+    assert.equal(rec.frontmatter.resolvedAt, undefined);
+    assert.equal(rec.frontmatter.resolutionReason, undefined);
+    assert.equal(rec.frontmatter.resolutionPr, undefined);
+    assert.ok(Array.isArray(rec.frontmatter.resolutionHistory));
+    assert.equal(rec.frontmatter.resolutionHistory!.length, 1);
+    assert.equal(rec.frontmatter.resolutionHistory![0].resolvedAt, undefined);
+    assert.equal(rec.frontmatter.resolutionHistory![0].resolutionReason, undefined);
+    assert.equal(typeof rec.frontmatter.resolutionHistory![0].reactivatedAt, 'string');
+    assert.ok(!Number.isNaN(Date.parse(String(rec.frontmatter.resolutionHistory![0].reactivatedAt))));
+  });
+
+  it('AC6: a failed reactivate after a successful cycle leaves the active record and history untouched', async () => {
+    const { resolveRecord, reactivateRecord } = await loadLifecycleStore();
+    const trap = await upsertRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      kind: 'trap',
+      slug: 'failure-after-success',
+      frontmatter: {
+        id: 'trap-failure-after-success',
+        title: 'Failure after success trap',
+        pathPatterns: ['src/**/*.ts']
+      },
+      body: 'Completed reactivation must survive a later failure.'
+    });
+    await resolveRecord({
+      cwd: tempProject,
+      vaultRoot: tempVault,
+      id: trap.id,
+      reason: 'fixed once',
+      pr: 'https://example.com/pr/9',
+      commit: 'aaaa'
+    });
+    await reactivateRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    const before = fs.readFileSync(trap.path, 'utf8');
+
+    await assert.rejects(
+      () =>
+        reactivateRecord({
+          cwd: tempProject,
+          vaultRoot: tempVault,
+          id: 'trap-missing-after-success'
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Record not found: trap-missing-after-success/);
+        return true;
+      }
+    );
+
+    assert.equal(
+      fs.readFileSync(trap.path, 'utf8'),
+      before,
+      'completed reactivation must remain unchanged after a later failure'
+    );
+    const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: trap.id });
+    assert.ok(rec);
+    assert.equal(rec.frontmatter.status, 'active');
+    assert.equal(rec.frontmatter.resolutionHistory?.length, 1);
   });
 });
 
