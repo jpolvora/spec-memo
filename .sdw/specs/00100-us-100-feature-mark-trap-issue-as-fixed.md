@@ -7,7 +7,7 @@ sourceIssue: 100
 sourceRepo: jpolvora/spec-memo
 sourceUrl: https://github.com/jpolvora/spec-memo/issues/100
 type: feature
-status: awaiting-approval
+status: implemented
 specDate: 2026-12-25
 ---
 # Feature: mark trap/issue as fixed (resolved/inactive) instead of deleting — excluded from bootstrap/search unless --include-inactive
