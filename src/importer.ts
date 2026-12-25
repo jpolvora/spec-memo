@@ -43,7 +43,7 @@ function normalizeRecordStatus(status: unknown): { status: RecordStatus; decisio
   if (s === 'accepted' || s === 'proposed') {
     return { status: 'active', decisionStatus: s };
   }
-  if (s === 'active' || s === 'paused' || s === 'shipped' || s === 'superseded' || s === 'archived') {
+  if (s === 'active' || s === 'paused' || s === 'shipped' || s === 'superseded' || s === 'archived' || s === 'resolved') {
     return { status: s as RecordStatus };
   }
   return { status: 'active' };

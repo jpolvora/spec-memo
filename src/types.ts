@@ -16,7 +16,8 @@ export type RecordStatus =
   | 'shipped'
   | 'superseded'
   | 'archived'
-  | 'completed';
+  | 'completed'
+  | 'resolved';
 
 export type RecordSource = 'agent' | 'human' | 'imported' | (string & {});
 
@@ -69,6 +70,14 @@ export interface RecordLink {
 
 export type FeedbackType = 'helpful' | 'not_helpful' | 'stale' | 'wrong';
 
+export interface ResolutionHistoryEntry {
+  resolvedAt?: string;
+  resolutionReason?: string;
+  resolutionPr?: string;
+  verifiedAtSha?: string;
+  reactivatedAt?: string;
+}
+
 export interface RecordFrontmatter {
   id: string;
   kind: RecordKind;
@@ -80,6 +89,10 @@ export interface RecordFrontmatter {
   ttl?: string;
   expires_at?: string;
   archivedReason?: string;
+  resolvedAt?: string;
+  resolutionReason?: string;
+  resolutionPr?: string;
+  resolutionHistory?: ResolutionHistoryEntry[];
   /** Ephemeral annotation when record is past expires_at (not persisted). */
   expired?: boolean;
   pathPatterns?: string[];
@@ -395,6 +408,8 @@ export interface SearchOptions {
   explain?: boolean;
   /** Include expired records in results (default false). */
   includeExpired?: boolean;
+  /** Include inactive (resolved/archived/superseded) records in results (default false). */
+  includeInactive?: boolean;
   /** Point-in-time ISO date for time-travel search. */
   asOf?: string;
 }
@@ -536,6 +551,42 @@ export interface ForgetResult {
   purged: boolean;
   path?: string;
 }
+
+export interface ResolveOptions {
+  cwd?: string;
+  projectId?: string;
+  vaultRoot?: string;
+  id?: string;
+  kind?: RecordKind;
+  slug?: string;
+  reason?: string;
+  resolutionReason?: string;
+  pr?: string;
+  resolutionPr?: string;
+  commit?: string;
+  verifiedAtSha?: string;
+}
+
+export interface ResolveResult {
+  id: string;
+  kind?: RecordKind;
+  status: RecordStatus;
+  path?: string;
+  alreadyResolved?: boolean;
+  alreadyActive?: boolean;
+  message?: string;
+}
+
+export interface ReactivateOptions {
+  cwd?: string;
+  projectId?: string;
+  vaultRoot?: string;
+  id?: string;
+  kind?: RecordKind;
+  slug?: string;
+}
+
+export type ReactivateResult = ResolveResult;
 
 export interface BootstrapOptions {
   cwd?: string;

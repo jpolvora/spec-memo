@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { MemoRecord, RecordFrontmatter, RecordKind, RecordSource, RecordStatus, AppendOptions, AppendResult, ForgetOptions, ForgetResult } from './types.js';
+import { MemoRecord, RecordFrontmatter, RecordKind, RecordSource, RecordStatus, AppendOptions, AppendResult, ForgetOptions, ForgetResult, ResolveOptions, ResolveResult, ReactivateOptions, ResolutionHistoryEntry } from './types.js';
 import { resolveProjectIdentity } from './identity.js';
 import { randomBytes } from 'node:crypto';
 import { ensureProjectVault, getVaultRoot, commitVaultChange, withVaultLock, withVaultLockSync, ensureVaultStructure } from './vault.js';
@@ -1071,6 +1071,214 @@ export async function forgetRecord(options: ForgetOptions): Promise<ForgetResult
     purged: false,
     path: record.path
   };
+  });
+}
+
+export const RESOLVE_ELIGIBLE_KINDS: RecordKind[] = ['trap', 'decision', 'spec', 'plan'];
+
+// Commit subjects use the kind-prefixed record id (`trap-<slug>` convention).
+function lifecycleCommitRef(kind: RecordKind, id: string): string {
+  return id.startsWith(`${kind}-`) ? id : `${kind}-${id}`;
+}
+
+async function scheduleHybridPushForLifecycle(vaultRoot: string, projectId: string): Promise<void> {
+  try {
+    const { scheduleHybridPush } = await import('./hybrid-sync.js');
+    scheduleHybridPush(vaultRoot, projectId);
+  } catch {
+    // Non-blocking: hybrid scheduling must never fail the local transition.
+  }
+}
+
+/**
+ * Mark an eligible record resolved (issue fixed), retaining its file and
+ * resolution proof in frontmatter. Mirrors forgetRecord addressing/locking;
+ * never deletes the file or writes a tombstone.
+ */
+export async function resolveRecord(options: ResolveOptions): Promise<ResolveResult> {
+  const vaultRoot = options.vaultRoot || getVaultRoot();
+  return withVaultLock(vaultRoot, async () => {
+    const identity = resolveProjectIdentity(options.cwd || process.cwd(), { vaultRoot });
+    const projectId = options.projectId || identity.projectId;
+
+    const record = await getRecord({
+      cwd: options.cwd,
+      projectId,
+      vaultRoot,
+      id: options.id,
+      kind: options.kind,
+      slug: options.slug
+    });
+
+    if (!record || !record.path) {
+      const lookup = options.id || `${options.kind || ''}/${options.slug || ''}`;
+      throw new Error(`Record not found: ${lookup}`);
+    }
+
+    const id = record.frontmatter.id;
+    const kind = record.frontmatter.kind;
+    const recordProjectId = String(record.frontmatter.project || projectId);
+
+    if (!RESOLVE_ELIGIBLE_KINDS.includes(kind)) {
+      throw new Error(
+        `Record kind '${kind}' cannot be resolved: only trap, decision, spec, and plan records can be resolved`
+      );
+    }
+
+    const reason = options.reason ?? options.resolutionReason;
+    const pr = options.pr ?? options.resolutionPr;
+    const commit = options.commit ?? options.verifiedAtSha;
+    if (reason !== undefined) assertNoSecrets(reason, 'resolution reason');
+    if (pr !== undefined) assertNoSecrets(pr, 'resolution pr');
+    if (commit !== undefined) assertNoSecrets(commit, 'resolution commit');
+
+    if (record.frontmatter.status === 'resolved') {
+      return {
+        id,
+        kind,
+        status: 'resolved' as RecordStatus,
+        path: record.path,
+        alreadyResolved: true,
+        message: `Record ${id} is already resolved`
+      };
+    }
+
+    assertNotInProductRoot(record.path, identity.rootPath, identity.isGit, vaultRoot);
+    dropPendingRefineForRecord(String(id));
+
+    const now = new Date().toISOString();
+    const updatedFrontmatter: RecordFrontmatter = {
+      ...record.frontmatter,
+      status: 'resolved',
+      updated: now,
+      resolvedAt: now,
+      ...(reason !== undefined ? { resolutionReason: reason } : {}),
+      ...(pr !== undefined ? { resolutionPr: pr } : {}),
+      ...(commit !== undefined ? { verifiedAtSha: commit } : {})
+    };
+
+    fs.writeFileSync(record.path, serializeRecord({ frontmatter: updatedFrontmatter, body: record.body }), 'utf8');
+
+    try {
+      const db = openIndex(vaultRoot);
+      indexRecord(db, { frontmatter: updatedFrontmatter, body: record.body }, record.path);
+    } catch {
+      // Non-blocking
+    }
+
+    rebuildCompiledViews(recordProjectId, vaultRoot);
+    commitVaultChange(`resolve ${kind}:${lifecycleCommitRef(kind, id)}`, vaultRoot, [path.join('projects', recordProjectId)], {
+      force: true
+    });
+    await scheduleHybridPushForLifecycle(vaultRoot, recordProjectId);
+
+    return {
+      id,
+      kind,
+      status: 'resolved' as RecordStatus,
+      path: record.path
+    };
+  });
+}
+
+/**
+ * Return a resolved record to active, clearing the active resolution fields
+ * and appending the cycle to resolutionHistory (verifiedAtSha is retained).
+ */
+export async function reactivateRecord(options: ReactivateOptions): Promise<ResolveResult> {
+  const vaultRoot = options.vaultRoot || getVaultRoot();
+  return withVaultLock(vaultRoot, async () => {
+    const identity = resolveProjectIdentity(options.cwd || process.cwd(), { vaultRoot });
+    const projectId = options.projectId || identity.projectId;
+
+    const record = await getRecord({
+      cwd: options.cwd,
+      projectId,
+      vaultRoot,
+      id: options.id,
+      kind: options.kind,
+      slug: options.slug
+    });
+
+    if (!record || !record.path) {
+      const lookup = options.id || `${options.kind || ''}/${options.slug || ''}`;
+      throw new Error(`Record not found: ${lookup}`);
+    }
+
+    const id = record.frontmatter.id;
+    const kind = record.frontmatter.kind;
+    const recordProjectId = String(record.frontmatter.project || projectId);
+
+    if (!RESOLVE_ELIGIBLE_KINDS.includes(kind)) {
+      throw new Error(
+        `Record kind '${kind}' cannot be reactivated: only trap, decision, spec, and plan records can be reactivated`
+      );
+    }
+
+    if (record.frontmatter.status === 'active') {
+      return {
+        id,
+        kind,
+        status: 'active' as RecordStatus,
+        path: record.path,
+        alreadyActive: true,
+        message: `Record ${id} is already active`
+      };
+    }
+
+    assertNotInProductRoot(record.path, identity.rootPath, identity.isGit, vaultRoot);
+    dropPendingRefineForRecord(String(id));
+
+    const now = new Date().toISOString();
+    const fm = record.frontmatter;
+    const history: ResolutionHistoryEntry[] = Array.isArray(fm.resolutionHistory)
+      ? [...fm.resolutionHistory]
+      : [];
+    if (
+      fm.status === 'resolved' ||
+      fm.resolvedAt !== undefined ||
+      fm.resolutionReason !== undefined ||
+      fm.resolutionPr !== undefined
+    ) {
+      const entry: ResolutionHistoryEntry = { reactivatedAt: now };
+      if (fm.resolvedAt !== undefined) entry.resolvedAt = String(fm.resolvedAt);
+      if (fm.resolutionReason !== undefined) entry.resolutionReason = String(fm.resolutionReason);
+      if (fm.resolutionPr !== undefined) entry.resolutionPr = String(fm.resolutionPr);
+      if (fm.verifiedAtSha !== undefined) entry.verifiedAtSha = String(fm.verifiedAtSha);
+      history.push(entry);
+    }
+
+    const updatedFrontmatter: RecordFrontmatter = {
+      ...fm,
+      status: 'active',
+      updated: now,
+      ...(history.length > 0 ? { resolutionHistory: history } : {})
+    };
+    delete updatedFrontmatter.resolvedAt;
+    delete updatedFrontmatter.resolutionReason;
+    delete updatedFrontmatter.resolutionPr;
+
+    fs.writeFileSync(record.path, serializeRecord({ frontmatter: updatedFrontmatter, body: record.body }), 'utf8');
+
+    try {
+      const db = openIndex(vaultRoot);
+      indexRecord(db, { frontmatter: updatedFrontmatter, body: record.body }, record.path);
+    } catch {
+      // Non-blocking
+    }
+
+    rebuildCompiledViews(recordProjectId, vaultRoot);
+    commitVaultChange(`reactivate ${kind}:${lifecycleCommitRef(kind, id)}`, vaultRoot, [path.join('projects', recordProjectId)], {
+      force: true
+    });
+    await scheduleHybridPushForLifecycle(vaultRoot, recordProjectId);
+
+    return {
+      id,
+      kind,
+      status: 'active' as RecordStatus,
+      path: record.path
+    };
   });
 }
 
