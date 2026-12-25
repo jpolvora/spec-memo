@@ -1805,5 +1805,100 @@ describe('Store Engine (resolve/reactivate lifecycle, spec 00100)', () => {
     assert.deepEqual(snapshotProjectMarkdown(tempVault), before);
     assertNoTombstone(tempVault, missingId);
   });
+
+  it('CR-001: resolveRecord rejects non-active source statuses with a clear error and writes nothing', async () => {
+    const { resolveRecord } = await loadLifecycleStore();
+    const ineligibleStatuses = ['archived', 'superseded', 'paused', 'shipped', 'completed'] as const;
+    for (const status of ineligibleStatuses) {
+      const seed = await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: `resolve-from-${status}`,
+        frontmatter: {
+          id: `trap-resolve-from-${status}`,
+          title: `Resolve from ${status}`,
+          status,
+          pathPatterns: [`src/resolve-from-${status}/**/*.ts`]
+        },
+        body: `Seed record whose source status is ${status}.`
+      });
+      const before = snapshotProjectMarkdown(tempVault);
+      await assert.rejects(
+        () =>
+          resolveRecord({
+            cwd: tempProject,
+            vaultRoot: tempVault,
+            id: seed.id,
+            reason: 'must not resolve'
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, new RegExp(`Record ${seed.id} cannot be resolved from status '${status}'`));
+          assert.match(err.message, /only active records can be resolved/);
+          return true;
+        }
+      );
+      assert.deepEqual(
+        snapshotProjectMarkdown(tempVault),
+        before,
+        `rejected resolve from ${status} must not rewrite any record`
+      );
+      const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: seed.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, status);
+      assert.equal(rec.frontmatter.resolvedAt, undefined);
+      assert.equal(rec.frontmatter.resolutionReason, undefined);
+      assertNoTombstone(tempVault, seed.id);
+    }
+  });
+
+  it('CR-001: reactivateRecord rejects non-resolved source statuses with a clear error and writes nothing', async () => {
+    const { reactivateRecord } = await loadLifecycleStore();
+    const ineligibleStatuses = ['archived', 'superseded', 'paused', 'shipped', 'completed'] as const;
+    for (const status of ineligibleStatuses) {
+      const seed = await upsertRecord({
+        cwd: tempProject,
+        vaultRoot: tempVault,
+        kind: 'trap',
+        slug: `reactivate-from-${status}`,
+        frontmatter: {
+          id: `trap-reactivate-from-${status}`,
+          title: `Reactivate from ${status}`,
+          status,
+          pathPatterns: [`src/reactivate-from-${status}/**/*.ts`]
+        },
+        body: `Seed record whose source status is ${status}.`
+      });
+      const before = snapshotProjectMarkdown(tempVault);
+      await assert.rejects(
+        () =>
+          reactivateRecord({
+            cwd: tempProject,
+            vaultRoot: tempVault,
+            id: seed.id
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(
+            err.message,
+            new RegExp(`Record ${seed.id} cannot be reactivated from status '${status}'`)
+          );
+          assert.match(err.message, /only resolved records can be reactivated/);
+          return true;
+        }
+      );
+      assert.deepEqual(
+        snapshotProjectMarkdown(tempVault),
+        before,
+        `rejected reactivate from ${status} must not rewrite any record`
+      );
+      const rec = await getRecord({ cwd: tempProject, vaultRoot: tempVault, id: seed.id });
+      assert.ok(rec);
+      assert.equal(rec.frontmatter.status, status);
+      assert.equal(rec.frontmatter.resolutionHistory, undefined);
+      assertNoTombstone(tempVault, seed.id);
+    }
+  });
 });
 

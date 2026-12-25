@@ -1177,15 +1177,20 @@ export async function resolveRecord(options: ResolveOptions): Promise<ResolveRes
     if (pr !== undefined) assertNoSecrets(pr, 'resolution pr');
     if (commit !== undefined) assertNoSecrets(commit, 'resolution commit');
 
-    if (record.frontmatter.status === 'resolved') {
-      return {
-        id,
-        kind,
-        status: 'resolved' as RecordStatus,
-        path: record.path,
-        alreadyResolved: true,
-        message: `Record ${id} is already resolved`
-      };
+    if (record.frontmatter.status !== 'active') {
+      if (record.frontmatter.status === 'resolved') {
+        return {
+          id,
+          kind,
+          status: 'resolved' as RecordStatus,
+          path: record.path,
+          alreadyResolved: true,
+          message: `Record ${id} is already resolved`
+        };
+      }
+      throw new Error(
+        `Record ${id} cannot be resolved from status '${record.frontmatter.status}': only active records can be resolved`
+      );
     }
 
     assertNotInProductRoot(record.path, identity.rootPath, identity.isGit, vaultRoot);
@@ -1260,15 +1265,20 @@ export async function reactivateRecord(options: ReactivateOptions): Promise<Reso
       );
     }
 
-    if (record.frontmatter.status === 'active') {
-      return {
-        id,
-        kind,
-        status: 'active' as RecordStatus,
-        path: record.path,
-        alreadyActive: true,
-        message: `Record ${id} is already active`
-      };
+    if (record.frontmatter.status !== 'resolved') {
+      if (record.frontmatter.status === 'active') {
+        return {
+          id,
+          kind,
+          status: 'active' as RecordStatus,
+          path: record.path,
+          alreadyActive: true,
+          message: `Record ${id} is already active`
+        };
+      }
+      throw new Error(
+        `Record ${id} cannot be reactivated from status '${record.frontmatter.status}': only resolved records can be reactivated`
+      );
     }
 
     assertNotInProductRoot(record.path, identity.rootPath, identity.isGit, vaultRoot);
