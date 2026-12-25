@@ -5,6 +5,14 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync, execSync } = require('child_process');
 
+let emitMonitorErrorEvent = () => false;
+try {
+  const _errorEmitter = require('../../sdw-monitor/scripts/error_event_emitter.cjs');
+  if (_errorEmitter && typeof _errorEmitter.emitErrorEvent === 'function') {
+    emitMonitorErrorEvent = _errorEmitter.emitErrorEvent;
+  }
+} catch {}
+
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
 }
@@ -300,6 +308,15 @@ function scan(options = {}) {
       message: exitCode === 0 ? 'Security leak scan passed.' : 'Security leak scan detected blocking findings.'
     };
   } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-security-checks',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      commandOrTool: staged ? 'scan --staged' : 'scan',
+      exitCode: 2,
+      message: `Scanner failure: ${err.message}`,
+    }, { root });
     // Fail closed (AC9)
     return {
       exitCode: 2,

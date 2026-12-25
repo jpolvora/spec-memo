@@ -5,6 +5,14 @@ const fs = require('fs');
 const path = require('path');
 const { execSync, spawnSync } = require('child_process');
 
+let emitMonitorErrorEvent = () => false;
+try {
+  const _errorEmitter = require('../../sdw-monitor/scripts/error_event_emitter.cjs');
+  if (_errorEmitter && typeof _errorEmitter.emitErrorEvent === 'function') {
+    emitMonitorErrorEvent = _errorEmitter.emitErrorEvent;
+  }
+} catch {}
+
 function normalizePath(p) {
   return String(p || '').replace(/\\/g, '/');
 }
@@ -193,6 +201,37 @@ function resolveBaseRef(options) {
   throw new Error('Unable to auto-detect base branch (checked config baseBranch, origin/main|master, main|master, merge-base, initial commit). Pass --base <ref>.');
 }
 
+function resolveSkillsRootForState(projectRoot, config) {
+  const root = path.resolve(projectRoot);
+  const cfg = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
+  const explicit = typeof cfg.skillsRoot === 'string' && cfg.skillsRoot.trim()
+    ? cfg.skillsRoot.trim().replace(/\{projectRoot\}/g, root)
+    : null;
+  if (explicit) return path.isAbsolute(explicit) ? path.normalize(explicit) : path.resolve(root, explicit);
+  try {
+    const sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
+    if (sdwConfig && typeof sdwConfig.loadConfig === 'function') {
+      const loaded = sdwConfig.loadConfig(root);
+      if (loaded && typeof loaded.skillsRoot === 'string' && loaded.skillsRoot.trim()) {
+        return path.isAbsolute(loaded.skillsRoot) ? path.normalize(loaded.skillsRoot) : path.resolve(root, loaded.skillsRoot);
+      }
+    }
+  } catch (e) {}
+  return path.join(root, 'skills');
+}
+
+function resolveStateRel(projectRoot, config) {
+  const root = path.resolve(projectRoot);
+  const cfg = (config && typeof config === 'object' && !Array.isArray(config)) ? config : loadProjectConfig(root);
+  const raw = cfg && typeof cfg.stateDir === 'string' && cfg.stateDir.trim() ? cfg.stateDir.trim() : null;
+  if (!raw) return '.sdw/state';
+  const skillsRoot = resolveSkillsRootForState(root, cfg);
+  const expanded = raw.replace(/\{projectRoot\}/g, root).replace(/\{skillsRoot\}/g, skillsRoot);
+  const abs = path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(root, expanded);
+  const rel = normalizePath(path.relative(root, abs));
+  return rel && rel !== '..' && !rel.startsWith('../') ? rel : null;
+}
+
 function getHeadInfo(projectRoot) {
   let head = null;
   let targetBranch = null;
@@ -242,7 +281,9 @@ function getChangedFiles(options) {
     });
   } catch (e) {}
 
-  return Array.from(fileSet).filter(f => f && !f.startsWith('.git/')).sort();
+  const stateRel = resolveStateRel(projectRoot, options.config);
+  return Array.from(fileSet).filter(f => f && !f.startsWith('.git/')
+    && !(stateRel && (f === stateRel || f.startsWith(stateRel + '/')))).sort();
 }
 
 const SECRET_PATTERNS = [
@@ -317,10 +358,12 @@ function buildHunk(lines, lineNum) {
   return slice.join('\n');
 }
 
-function fixPrescription(rule, filePath) {
+function fixPrescription(rule, filePath, enableTestingFeatures = false) {
   switch (rule) {
     case 'no_debugger_statements':
-      return `1. Delete the standalone debugger line at ${filePath}. 2. Re-run relevant tests. 3. Re-run sdw-code-review to confirm 0 blocking findings.`;
+      return enableTestingFeatures
+        ? `1. Delete the standalone debugger line at ${filePath}. 2. Re-run relevant tests. 3. Re-run sdw-code-review to confirm 0 blocking findings.`
+        : `1. Delete the standalone debugger line at ${filePath}. 2. Re-run sdw-code-review to confirm 0 blocking findings.`;
     case 'unresolved_todos':
       return `1. Resolve the TODO at ${filePath} or file it as a tracked task. 2. Remove the comment or convert it to a spec AC. 3. Re-run review.`;
     case 'hardcoded_secret':
@@ -328,7 +371,7 @@ function fixPrescription(rule, filePath) {
     case 'sensitive_filename':
       return `1. Remove the sensitive file from the diff (git rm --cached) and add it to .gitignore. 2. Rotate any committed credentials. 3. Re-run review.`;
     case 'no_python_in_skills':
-      return `1. Rewrite the helper in Node.js 22 CommonJS (.cjs) with stdlib only. 2. Delete the .py file under skills/. 3. Re-run review.`;
+      return `1. Rewrite the helper in Node.js 22.20+ CommonJS (.cjs) with stdlib only. 2. Delete the .py file under skills/. 3. Re-run review.`;
     case 'unrequested_scope_expansion':
       return `1. Remove the unrequested or speculative code, or confirm scope via ask_question. 2. Keep the diff minimal. 3. Re-run review.`;
     case 'oversized_diff':
@@ -338,7 +381,11 @@ function fixPrescription(rule, filePath) {
   }
 }
 
-function analyzeChangedFiles(projectRoot, base, files) {
+function analyzeChangedFiles(projectRoot, base, files, options = {}) {
+  const config = (options && options.config) || loadProjectConfig(projectRoot);
+  const enableTestingFeatures = options && options.enableTestingFeatures !== undefined
+    ? Boolean(options.enableTestingFeatures)
+    : (config && config.enableTestingFeatures !== undefined ? Boolean(config.enableTestingFeatures) : false);
   const raw = [];
   for (const f of files) {
     const norm = normalizePath(f);
@@ -473,7 +520,7 @@ function analyzeChangedFiles(projectRoot, base, files) {
     line: f.line,
     rule: f.rule,
     message: f.message,
-    fix: fixPrescription(f.rule, f.path),
+    fix: fixPrescription(f.rule, f.path, enableTestingFeatures),
     hunk: f.hunk,
     fixable: Boolean(f.fixable),
     status: 'open'
@@ -583,7 +630,13 @@ function runCodeReview(options) {
   const { head, targetBranch } = getHeadInfo(projectRoot);
   const changedFiles = getChangedFiles({ projectRoot, base: resolved.base });
 
-  let findings = analyzeChangedFiles(projectRoot, resolved.base, changedFiles);
+  const config = options.config || loadProjectConfig(projectRoot);
+  const enableTestingFeatures = options.enableTestingFeatures !== undefined
+    ? Boolean(options.enableTestingFeatures)
+    : (config && config.enableTestingFeatures !== undefined ? Boolean(config.enableTestingFeatures) : false);
+  const reviewOpts = { ...options, config, enableTestingFeatures };
+
+  let findings = analyzeChangedFiles(projectRoot, resolved.base, changedFiles, reviewOpts);
   let fixedFiles = [];
   let fixedRecords = [];
   let plannedFixes = [];
@@ -604,7 +657,7 @@ function runCodeReview(options) {
       if (fixed.length === 0) break;
       fixed.forEach(f => { if (!fixedFiles.includes(f)) fixedFiles.push(f); });
       fixable.forEach(f => { fixedAcc.push({ ...f, status: 'fixed' }); });
-      findings = analyzeChangedFiles(projectRoot, resolved.base, getChangedFiles({ projectRoot, base: resolved.base }));
+      findings = analyzeChangedFiles(projectRoot, resolved.base, getChangedFiles({ projectRoot, base: resolved.base }), reviewOpts);
     }
     fixedRecords = fixedAcc;
   }
@@ -735,6 +788,15 @@ function main() {
   const targetRoot = opts.target ? path.resolve(opts.target) : findProjectRoot();
   if (opts.target && (!fs.existsSync(targetRoot) || !fs.statSync(targetRoot).isDirectory())) {
     const msg = `Invalid target directory: "${opts.target}" does not exist or is not a directory.`;
+    emitMonitorErrorEvent({
+      skill: 'sdw-code-review',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      exitCode: 1,
+      message: msg,
+      context: { source: 'cli_invalid_target' }
+    }, { root: findProjectRoot() });
     if (opts.json) {
       console.log(JSON.stringify({ passed: false, error: msg, findings: [], errorCount: 0, warningCount: 0, suggestionCount: 0 }, null, 2));
     } else {
@@ -775,6 +837,15 @@ function main() {
     }
     process.exit(report.passed ? 0 : 1);
   } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-code-review',
+      eventType: 'step_failure',
+      severity: 'error',
+      category: 'step_failure',
+      exitCode: 1,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'cli_main' }
+    }, { root: targetRoot });
     if (opts.json) {
       console.log(JSON.stringify({ passed: false, error: err.message, findings: [], errorCount: 0, warningCount: 0, suggestionCount: 0 }, null, 2));
     } else {

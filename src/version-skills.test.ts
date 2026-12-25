@@ -491,7 +491,7 @@ describe('check_version and install_skills', () => {
     const version = getPackageVersion();
     const root = getPackageRoot();
     for (const skill of ['ws-memo', 'ws-session-tracking']) {
-      const text = fs.readFileSync(path.join(root, '.agents', 'skills', skill, 'SKILL.md'), 'utf8');
+      const text = fs.readFileSync(path.join(root, 'skills', skill, 'SKILL.md'), 'utf8');
       const m = text.match(/^version:\s*(.+)$/m);
       assert.ok(m, `${skill} missing version frontmatter`);
       assert.equal(m![1].trim(), version, `${skill} version must match package.json`);

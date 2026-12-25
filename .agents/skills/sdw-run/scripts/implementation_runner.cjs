@@ -5,9 +5,119 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawnSync, execSync } = require('child_process');
 const stateManager = require('./state_manager.cjs');
+const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
+const { renderTemplate, resolveDispatchIdentity, prependRoleBrief } = require('./prompt_templates.cjs');
 
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
+}
+
+/**
+ * Strips checkout-absolute `<checkoutRoot>/` prefixes from prompt text before
+ * hashing (Spec 00130), so prompt hash pins stay machine-independent.
+ * The checkout root defaults to this script's repository root; a caller may
+ * pass an explicit checkoutRoot (for example a simulated second checkout).
+ * Fenced (sandbox) prompts embed two roots: the clone fence root and the real
+ * source workspace, so callers may pass an array `[cloneRoot, sourceRoot]`.
+ * Bare roots (no trailing slash) are replaced with `<checkoutRoot>` instead of
+ * being dropped, so absolutePaths `--root "<root>"` and fence lines stay
+ * structurally intact.
+ */
+function normalizePromptPaths(text, checkoutRoot) {
+  if (typeof text !== 'string') {
+    throw new Error('normalizePromptPaths: prompt text must be a string');
+  }
+  const requestedRoots = checkoutRoot === undefined ? []
+    : (Array.isArray(checkoutRoot) ? checkoutRoot : [checkoutRoot]);
+  if (requestedRoots.some((r) => typeof r !== 'string' || !r.trim())) {
+    // `null` is a non-string here and is rejected like any other invalid value;
+    // only an omitted (undefined) checkoutRoot falls back to the repo root.
+    throw new Error('normalizePromptPaths: checkoutRoot must be a string when provided');
+  }
+  const roots = new Set();
+  const addRoot = (value) => {
+    const normalized = typeof value === 'string'
+      ? normalizePath(value).replace(/\/+$/, '')
+      : '';
+    if (normalized) roots.add(normalized);
+  };
+  for (const r of requestedRoots) addRoot(r);
+  addRoot(path.resolve(__dirname, '../../..'));
+  // Longest root first so a nested checkout root is consumed before the
+  // shorter root that contains it.
+  const orderedRoots = [...roots].sort((a, b) => b.length - a.length);
+  let normalizedText = text;
+  // `<root>/...` (finish-command script path, absolute skills roots): drop the
+  // root so the parsed remainder is project-relative. Roots are matched in
+  // both separator forms: producers normalize most embeddings to forward
+  // slashes, but a native Windows path.join embedding (for example the
+  // skillsRoot template substitution) keeps backslashes, and those must not
+  // survive normalization either. Other backslashes in prompt text (diff
+  // contents, escapes) are left untouched.
+  for (const root of orderedRoots) {
+    normalizedText = normalizedText.split(`${root}/`).join('');
+    const backslashRoot = root.split('/').join('\\');
+    if (backslashRoot !== root) {
+      normalizedText = normalizedText.split(`${backslashRoot}\\`).join('');
+    }
+  }
+  // Bare `<root>` (absolutePaths `--root "<root>"`, working directory line,
+  // sandbox fence): keep a stable token so the surrounding structure survives.
+  // Replacement is boundary-aware: a longer sibling path that merely starts
+  // with the root (`/srv/repository` for root `/srv/repo`) is not a bare root
+  // and must survive untouched, in both separator forms.
+  for (const root of orderedRoots) {
+    const variants = [...new Set([root, root.split('/').join('\\')])];
+    for (const variant of variants) {
+      const escaped = variant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      normalizedText = normalizedText.replace(
+        new RegExp(`(^|[^A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`, 'g'),
+        '$1<checkoutRoot>');
+    }
+  }
+  return normalizedText;
+}
+
+function resolveTaskBriefRole(task, refineMode) {
+  if (refineMode) return 'refiner';
+  const declared = task && (task.role || task.type);
+  if (typeof declared === 'string' && declared.trim()) return declared.trim();
+  // Turbo's synthetic task carries no planner-declared role; its catalog role
+  // is implementation so the brief and config-resolved identity render.
+  if (task && task.turbo === true) return 'implementation';
+  const taskId = task && typeof task.id === 'string' ? task.id : '';
+  if (taskId.endsWith('-test')) return 'test_author';
+  if (taskId.endsWith('-impl')) return 'implementation';
+  return null;
+}
+
+/**
+ * Rewrites the shared report contract for command-mode workers (Spec 00191).
+ *
+ * Both parent-addressed anchors must be present. A missing anchor fails closed:
+ * String.replace silently no-ops on an absent pattern, which would emit a
+ * parent-worded contract to a command-mode worker while the terminal section
+ * names the CLI as submitter.
+ */
+function applyCommandModeReportContract(reportContract) {
+  if (typeof reportContract !== 'string') {
+    throw new Error('applyCommandModeReportContract: report contract text must be a string');
+  }
+  const anchors = [
+    { from: 'Reply to the parent agent', to: 'Reply to the CLI' },
+    { from: 'the parent will abandon', to: 'the CLI will abandon' }
+  ];
+  const missing = anchors
+    .filter(anchor => !reportContract.includes(anchor.from))
+    .map(anchor => anchor.from);
+  if (missing.length > 0) {
+    throw new Error(`applyCommandModeReportContract: missing command-mode anchor(s): ${missing.join(', ')}`);
+  }
+  let rewritten = reportContract;
+  for (const anchor of anchors) {
+    rewritten = rewritten.replace(anchor.from, anchor.to);
+  }
+  return rewritten;
 }
 
 /**
@@ -16,16 +126,37 @@ function normalizePath(p) {
  * The prompt is a complete brief: assigned criteria verbatim, the criteria it
  * must not regress, its target files, a scope fence, dependency context,
  * partial progress inherited from an abandoned dispatch, explicit prohibitions,
- * an honest evidence template, a report contract, and the finish command.
+ * an honest evidence template, a report contract, and a mode-aware terminal
+ * submission section naming the owner of `task finish`.
  */
 function renderTaskPrompt(options) {
   const {
     targetRoot, specSlug, specPath, runId, stateDir, task, specAcs, useWorktrees, taskWorktreeRel,
-    dagTasks, taskStates, abandonments, absolutePaths, refineMode
+    dagTasks, taskStates, abandonments, absolutePaths, refineMode, testPatterns: optTestPatterns
   } = options;
+  const hasTestingConfig = (options.enableTestingFeatures !== undefined) ||
+    (options.config && options.config.enableTestingFeatures !== undefined);
+
+  const enableTestingFeatures = hasTestingConfig
+    ? (options.enableTestingFeatures !== undefined
+      ? Boolean(options.enableTestingFeatures)
+      : Boolean(options.config.enableTestingFeatures))
+    : (task && (task.role === 'test_author' || (task.dependencies && task.dependencies.some(d => d.includes('-test')))));
   const root = targetRoot ? path.resolve(targetRoot) : process.cwd();
   const absStateDir = stateDir ? (path.isAbsolute(stateDir) ? stateDir : path.resolve(root, stateDir)) : path.join(root, '.sdw', 'state');
   const taskPromptDir = path.join(absStateDir, specSlug, runId);
+
+  const testPatterns = (Array.isArray(optTestPatterns) && optTestPatterns.length > 0)
+    ? optTestPatterns
+    : (Array.isArray(task && task.testPatterns) && task.testPatterns.length > 0
+      ? task.testPatterns
+      : ['tests/**', '**/*.test.*', '**/*.spec.*']);
+  const patternsDisplay = testPatterns.join(', ');
+  const declaredTestFiles = (Array.isArray(task && task.declaredTestFiles) ? task.declaredTestFiles : [])
+    .map(f => normalizePath(String(f || '').trim()))
+    .filter(Boolean);
+  const declaredTestsDisplay = declaredTestFiles.join(', ');
+  const declaredTestsBackticked = declaredTestFiles.map(f => `\`${f}\``).join(', ');
 
   if (!fs.existsSync(taskPromptDir)) {
     fs.mkdirSync(taskPromptDir, { recursive: true });
@@ -52,10 +183,13 @@ function renderTaskPrompt(options) {
   const dependencies = Array.isArray(task.dependencies) ? task.dependencies : [];
   const acceptedById = (taskStates && typeof taskStates === 'object') ? taskStates : {};
 
-  let prompt = `# Implementation Task Prompt: ${task.id} (${specSlug})\n\n`;
+  const specNumberMatch = String(specSlug || '').match(/^(\d+)(?:-|$)/);
+  const displayTaskId = specNumberMatch ? `${specNumberMatch[1]}-${task.id}` : task.id;
+
+  let prompt = `# Implementation Task Prompt: ${displayTaskId} (${specSlug})\n\n`;
 
   prompt += `## Task Context\n`;
-  prompt += `- **Task ID:** ${task.id}\n`;
+  prompt += `- **Task ID:** ${displayTaskId}\n`;
   prompt += `- **Task Title:** ${task.title || task.id}\n`;
   prompt += `- **Specification:** ${specPath ? normalizePath(specPath) : '(not recorded)'}\n`;
   prompt += `- **Specification Slug:** ${specSlug}\n`;
@@ -63,19 +197,26 @@ function renderTaskPrompt(options) {
   prompt += `- **Working Directory:** \`${workingDirDisplay}\`\n`;
   prompt += `- **Evidence File Destination:** \`${evidenceDisplay}\`\n\n`;
 
+  if (absolutePaths) {
+    try {
+      const sandboxMod = require('./sandbox.cjs');
+      const fence = sandboxMod.renderSandboxFence({ fenceRoot: root });
+      if (fence) prompt += `${fence}\n`;
+    } catch (e) {}
+  }
+
+  prompt += `${WORKER_ENVIRONMENT_BLOCK}\n\n`;
+
   if (refineMode) {
-    prompt += `## Second Pass (Refinement) Mode\n`;
-    prompt += `This specification is already delivered. Your first job is to close the distance between the specification and the code; simplification comes second.\n`;
-    prompt += `1. Audit every acceptance criterion against the current implementation, including call sites, tests, configuration, and documentation.\n`;
-    prompt += `2. Fill what is missing or drifted: when the specification states behavior that is absent, partial, or implemented differently, implement it now. Drift also covers stale documentation, configuration, schema entries, and tests that no longer match the delivered behavior. This gap closure is inside the specification's scope and is expected.\n`;
-    prompt += `3. Then look for concrete simplification and quality opportunities in the files you are already touching: duplicated or dead logic, needless abstraction, missing validation, redundant tests.\n`;
-    prompt += `4. Do not add features the specification does not require, do not rename for taste, and do not refactor unrelated code. No behavior changes beyond the gaps and drift the specification requires.\n`;
-    prompt += `5. Report each criterion as already satisfied, gap filled, or drift repaired. \`filesChanged: []\` is honest only when every criterion already holds and no drift remains.\n`;
-    prompt += `6. Your \`summary\` must list each gap, drift, and opportunity you considered and whether you applied or skipped it, with the reason.\n\n`;
+    prompt += `${renderTemplate('refine-mode')}\n\n`;
   }
 
   prompt += `## Description\n`;
   prompt += `${task.description || 'Implement the assigned requirements in accordance with the specification.'}\n\n`;
+
+  if (options.projectContext) {
+    prompt += `${String(options.projectContext).trim()}\n\n`;
+  }
 
   prompt += `## Assigned Acceptance Criteria\n`;
   if (assignedAcs.length > 0) {
@@ -91,16 +232,37 @@ function renderTaskPrompt(options) {
     prompt += remainingAcs.map(ac => `- ${ac.id}`).join('\n') + `\n\n`;
   }
 
+  const role = task && task.role;
+
   prompt += `## Target Files\n`;
   if (Array.isArray(task.targetFiles) && task.targetFiles.length > 0) {
     task.targetFiles.forEach(f => { prompt += `- \`${normalizePath(f)}\`\n`; });
+  } else if (role === 'test_author') {
+    prompt += `- Test files matching configured test file patterns (${patternsDisplay}).\n`;
   } else {
     prompt += `- No explicit targets. Modify the minimum number of files required to satisfy the assigned criteria.\n`;
   }
   prompt += `\n`;
 
   prompt += `## Scope Fence\n`;
-  prompt += `- **Permitted:** the target files above, plus new files required by the assigned criteria.\n`;
+  if (useWorktrees && taskWorktreeRel) {
+    prompt += `- **Worktree fence (exclusive):** \`${workingDirRel}\` is your exclusive write fence: make every task edit inside this worktree and never in the primary working tree. Prompt, evidence, and run-state files stay under the primary project state directory.\n`;
+  }
+  prompt += `- **Write fence:** read any project file (the specification's Exact files first as primary context); write only files in the task write set below. Role segregation still governs which files each role may write.\n`;
+  if (role === 'test_author') {
+    prompt += `- **Permitted:** only test files matching configured test file patterns (${patternsDisplay}).\n`;
+    prompt += `- **Forbidden:** modifying production code files. All non-test files are strictly prohibited.\n`;
+  } else if (role === 'implementation' && enableTestingFeatures) {
+    if (declaredTestFiles.length > 0) {
+      prompt += `- **Permitted:** production code files (the target files above, plus new production files required by the assigned criteria), plus the spec-declared regression test files: ${declaredTestsBackticked}.\n`;
+      prompt += `- **Forbidden:** modifying any other test file matching configured test file patterns (${patternsDisplay}). The test-file prohibition is waived only for the spec-declared regression test files named here.\n`;
+    } else {
+      prompt += `- **Permitted:** only production code files (the target files above, plus new production files required by the assigned criteria). All test files are explicitly excluded.\n`;
+      prompt += `- **Forbidden:** modifying test files matching configured test file patterns (${patternsDisplay}). Test file modifications are strictly prohibited.\n`;
+    }
+  } else {
+    prompt += `- **Permitted:** the target files above, plus new files required by the assigned criteria.\n`;
+  }
   prompt += `- **Forbidden:** files owned by other tasks, \`.sdw/state/**\`, task prompt and evidence files of other tasks, and \`.git/**\`.\n`;
   if (specPath) {
     prompt += `- **Forbidden:** editing the specification (\`${normalizePath(specPath)}\`); report a needed spec change instead.\n`;
@@ -144,61 +306,142 @@ function renderTaskPrompt(options) {
   }
 
   if (task.contextPrompt) {
+    let cp = task.contextPrompt;
+    if (!enableTestingFeatures) {
+      cp = cp
+        .replace(/Satisfy the existing test suite[^\n]*\n?/gi, '')
+        .replace(/without modifying test files[^\n]*/gi, '')
+        .trim();
+    }
     prompt += `## Architectural Guidance\n`;
-    prompt += `${task.contextPrompt}\n\n`;
+    prompt += `${cp}\n\n`;
   }
 
-  prompt += `## Implementation Rules (sdw-rules)\n`;
-  prompt += `Load and follow the shared \`sdw-rules\` skill before acting (installed under \`.agents/skills/sdw-rules/\` or \`skills/sdw-rules/\`). It is the canonical source for the rules below.\n`;
-  prompt += `- **Simplicity first:** write the minimum code that satisfies the assigned criteria; no speculative abstraction, layering, or configurability.\n`;
-  prompt += `- **Surgical changes:** touch only the scope fence; no drive-by refactors, renames, or formatting churn.\n`;
-  prompt += `- **No unrequested features:** implement exactly what the assigned criteria require.\n\n`;
+  if (role === 'test_author') {
+    prompt += `${renderTemplate('test-author-instructions')}\n\n`;
+  } else if (role === 'implementation') {
+    prompt += renderTemplate('implementation-instructions', {
+      IMPL_INSTRUCTIONS: enableTestingFeatures
+        ? (declaredTestFiles.length > 0
+          ? `Satisfy the existing test suite. Create or update and run the spec-declared regression test files (${declaredTestsDisplay}); they are mandatory deliverables. Modifying any other test files is strictly prohibited.`
+          : 'Satisfy the existing test suite. Modifying test files is strictly prohibited.')
+        : 'Satisfy assigned acceptance criteria directly in accordance with sdw-rules.'
+    }) + '\n\n';
+  }
 
-  prompt += `## Test Discipline\n`;
-  prompt += `- **While iterating:** run only the focused check for the files you touched, such as the single test file that covers them, one case, or \`node --check\` for syntax; do not re-run the full suite after every edit.\n`;
-  prompt += `- **Full suite only when required:** the change touches a shared helper, an area shared by several tasks, or a gate failure outside this task's scope; record the run and the reason in \`tests\`.\n`;
-  prompt += `- **Before reporting:** run the full suite once and record that run in \`tests\`.\n\n`;
+  if (role === 'implementation') {
+    prompt += `${renderTemplate('invariant-sweep')}\n\n`;
+  }
 
-  prompt += `## Prohibited Actions\n`;
-  prompt += `- Do not run \`git commit\`, \`git push\`, \`git branch\`, \`git checkout\`, \`git worktree\`, or \`git tag\`. The orchestrator owns version control.\n`;
-  prompt += `- Do not spawn subagents or delegate this task to another agent.\n`;
-  prompt += `- Do not modify files outside the scope fence.\n`;
-  prompt += `- Do not write run state, prompt files, or the specification.\n`;
-  prompt += `- Do not record a test you did not execute.\n`;
-  prompt += `- Do not report \`status: "success"\` while any assigned criterion is unmet.\n\n`;
+  prompt += `${renderTemplate('implementation-rules')}\n\n`;
+
+  if (enableTestingFeatures) {
+    prompt += `${renderTemplate('test-discipline')}\n\n`;
+  }
+
+  const roleProhibition = role === 'test_author'
+    ? '- Modifying production code files is strictly prohibited. You may only create or modify test files.\n'
+    : (role === 'implementation' && enableTestingFeatures
+      ? (declaredTestFiles.length > 0
+        ? `- Modifying test files is strictly prohibited except the spec-declared regression test files: ${declaredTestsBackticked}. Test suite assertions must not be weakened or altered.\n`
+        : '- Modifying test files is strictly prohibited. Test suite assertions must not be weakened or altered.\n')
+      : '');
+  prompt += renderTemplate('prohibited-actions', {
+    ROLE_PROHIBITION: roleProhibition,
+    TEST_RECORD_LINE: enableTestingFeatures ? '- Do not record a test you did not execute.\n' : ''
+  }) + '\n\n';
 
   prompt += `## Evidence Schema (\`${evidenceDisplay}\`)\n`;
   prompt += `Write this file when the work is done. Fill every field honestly; no field is pre-filled:\n`;
   prompt += `\`\`\`json\n`;
-  prompt += JSON.stringify({
+  const evidenceExample = {
     taskId: task.id,
     status: '',
     acIds: [],
     filesChanged: [],
-    tests: [],
+    ...(task.turbo === true ? {
+      acEvidence: Object.fromEntries(assignedAcs.map((ac) => [ac.id, '<existing project-relative file>::<test name or line>']))
+    } : {}),
+    exactFileWaivers: [{
+      path: '<project-relative exact-file path intentionally left unchanged>',
+      reason: '<non-empty truthful reason it was left unchanged; never a token edit made only to satisfy the gate>'
+    }],
+    writeSetDeclarations: [{
+      path: '<project-relative file referenced by the specification but outside the task write set>',
+      reason: '<non-empty truthful reason the file had to change>'
+    }],
+    noChange: false,
+    noChangeReason: '<non-empty reason; required only when noChange is true>',
+    tests: [{
+      name: '<short test name>',
+      status: '',
+      command: '<command you ran>',
+      result: '<exit code and summary>'
+    }],
     summary: ''
-  }, null, 2) + `\n`;
+  };
+  prompt += JSON.stringify(evidenceExample, null, 2) + `\n`;
   prompt += `\`\`\`\n`;
-  prompt += `- \`status\`: \`success\` when every assigned criterion is met; otherwise \`partial\`, \`failed\`, or \`blocked\`.\n`;
-  prompt += `- \`acIds\`: the assigned criteria this task satisfies.\n`;
-  prompt += `- \`filesChanged\`: project-relative paths you actually modified or created${refineMode ? '; \`[]\` is required when the refinement changed nothing' : ''}.\n`;
-  prompt += `- \`tests\`: only commands you actually ran, with their real result; \`[]\` when nothing is testable.\n`;
-  prompt += `- \`summary\`: one or two sentences describing what changed.\n\n`;
+  prompt += renderTemplate('evidence-notes', {
+    FILES_CHANGED_SUFFIX: refineMode ? '; `[]` is required when the refinement changed nothing' : '',
+    SUMMARY_BULLET: role === 'implementation'
+      ? '- `summary`: one or two sentences describing what changed; the summary must also list invariants considered and sibling writers checked (and the differential diff count when applicable).'
+      : '- `summary`: one or two sentences describing what changed.'
+  }) + '\n\n';
+  if (task.turbo === true) {
+    prompt += 'Turbo evidence gate: `acEvidence` must map EVERY assigned acceptance criterion to a non-empty pointer naming an existing project-relative file, optionally suffixed with `::testName` or `:line` (for example `skills/example.cjs::my test`). A missing or unresolvable pointer rejects acceptance before the checkpoint commit and names the uncovered criteria.\n\n';
+  }
+  if (declaredTestFiles.length > 0) {
+    prompt += `Declared regression tests gate: \`filesChanged\` must include every spec-declared regression test file (${declaredTestsBackticked}) and \`tests\` must record at least one \`passed\` entry whose \`name\` or \`command\` names each declared file. A missing declared test change or passing entry rejects acceptance before the checkpoint commit.\n\n`;
+  }
 
-  prompt += `## Report Contract\n`;
-  prompt += `Reply to the parent agent with a compact report, not code and not logs:\n`;
-  prompt += `1. \`taskId\` and \`status\` (\`success\`, \`partial\`, \`failed\`, or \`blocked\`).\n`;
-  prompt += `2. The project-relative \`filesChanged\` list.\n`;
-  prompt += `3. The acceptance criteria ids satisfied.\n`;
-  prompt += `4. Each test command executed with its result.\n`;
-  prompt += `5. Blockers, when any criterion could not be met.\n`;
-  prompt += `When \`status\` is not \`success\`, do not write a success evidence file; the parent will abandon and re-dispatch.\n\n`;
+  // Submission ownership follows the dispatch mode (spec 00190): the host
+  // submits in subagent mode, the CLI accepts the evidence file in command
+  // mode. With no explicit mode the legacy command-shaped section is kept for
+  // renderers that are not part of a dispatch run.
+  const dispatchMode = options.dispatchMode;
+  let reportContract = renderTemplate('report-contract');
+  let submissionNextAction = '';
+  if (dispatchMode === 'subagent') {
+    submissionNextAction = 'The parent submits `task finish` from the evidence file path after the worker reports; do not run it yourself.';
+  } else if (dispatchMode === 'command') {
+    reportContract = applyCommandModeReportContract(reportContract);
+    submissionNextAction = 'The CLI accepts the evidence file and submits the task after the subprocess exits; do not run `task finish` from the subprocess.';
+  }
+  prompt += `${reportContract}\n`;
+  if (submissionNextAction) prompt += `${submissionNextAction}\n`;
+  prompt += `\n`;
 
   prompt += `## Finish Command\n`;
-  prompt += `Run this once the evidence file exists:\n`;
-  prompt += `\`\`\`bash\n`;
-  prompt += `node "${normalizePath(path.join(__dirname, 'sdw_run.cjs'))}" task finish --run-id ${runId} --task ${task.id} --evidence ${absolutePaths ? `"${evidenceDisplay}"` : evidenceFileRel}${absolutePaths ? ` --root "${normalizePath(root)}"` : ''}\n`;
-  prompt += `\`\`\`\n`;
+  if (dispatchMode === 'subagent') {
+    prompt += `Do not run \`task finish\` yourself. After the worker reports, the parent submits \`task finish\` from the evidence file path; the parent owns submission and the worker must not run it.\n`;
+  } else if (dispatchMode === 'command') {
+    prompt += `Do not run \`task finish\` from the subprocess. After the subprocess exits, the CLI accepts the evidence file and submits the task; the CLI owns submission and the subprocess must not run \`task finish\`.\n`;
+  } else {
+    prompt += `Run this once the evidence file exists:\n`;
+    prompt += `\`\`\`bash\n`;
+    prompt += `node "${normalizePath(path.join(__dirname, 'sdw_run.cjs'))}" task finish --run-id ${runId} --task ${task.id} --evidence ${absolutePaths ? `"${evidenceDisplay}"` : evidenceFileRel}${absolutePaths ? ` --root "${normalizePath(root)}"` : ''}\n`;
+    prompt += `\`\`\`\n`;
+  }
+
+  const briefRole = resolveTaskBriefRole(task, refineMode);
+  const taskModel = (task && task.model) || options.model;
+  const taskEffort = (task && task.effort) || options.effort;
+  const requestedEffort = options.requestedEffort !== undefined
+    ? options.requestedEffort
+    : ((task && task.effort) || undefined);
+  const identity = resolveDispatchIdentity(briefRole, {
+    config: options.config,
+    llmConfig: options.llmConfig,
+    model: taskModel,
+    effort: taskEffort,
+    requestedEffort,
+    effectiveEffort: options.effectiveEffort,
+    provider: options.provider,
+    harness: options.harness || options.harnessAdapter,
+    env: options.env
+  });
+  prompt = prependRoleBrief(prompt, identity);
 
   fs.writeFileSync(promptFileAbs, prompt, 'utf8');
 
@@ -260,28 +503,129 @@ function checkTaskDependencies(dagPlan, taskId, completedTaskIds = new Set()) {
 }
 
 /**
- * Creates an isolated git worktree for a task branching from the primary tree HEAD.
+ * Preflights the git/worktree environment before any worktree write.
+ *
+ * Fails closed with an actionable error naming the exact condition: git
+ * unavailable, workspace not a git repository, worktree root not a writable
+ * directory, or an existing worktree path/branch collision. Never creates,
+ * moves, or deletes anything.
  */
-function createTaskWorktree(targetRoot, runId, taskId) {
+function preflightWorktreeEnvironment(targetRoot) {
   const root = targetRoot ? path.resolve(targetRoot) : process.cwd();
+
+  const versionProc = spawnSync('git', ['--version'], { cwd: root, encoding: 'utf8' });
+  if (versionProc.error || versionProc.status !== 0) {
+    throw new Error('Cannot create git worktree: git is unavailable on PATH; install git and retry.');
+  }
+
+  const repoProc = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  if (repoProc.error || repoProc.status !== 0 || String(repoProc.stdout || '').trim() !== 'true') {
+    throw new Error(`Cannot create git worktree: workspace at "${normalizePath(root)}" is not a git repository.`);
+  }
+
+  const worktreeRootAbs = path.join(root, '.sdw', 'worktrees');
+  if (fs.existsSync(worktreeRootAbs)) {
+    let stat;
+    try {
+      stat = fs.statSync(worktreeRootAbs);
+    } catch (statErr) {
+      throw new Error(`Cannot create git worktree: worktree root "${normalizePath('.sdw/worktrees')}" is unreadable.`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`Cannot create git worktree: worktree root "${normalizePath('.sdw/worktrees')}" is not a writable directory; refusing to overwrite it.`);
+    }
+    try {
+      fs.accessSync(worktreeRootAbs, fs.constants.W_OK | fs.constants.X_OK);
+    } catch (accessErr) {
+      throw new Error(`Cannot create git worktree: worktree root "${normalizePath('.sdw/worktrees')}" is not writable.`);
+    }
+  } else {
+    const sdwAbs = path.join(root, '.sdw');
+    if (fs.existsSync(sdwAbs)) {
+      let sdwStat = null;
+      try { sdwStat = fs.statSync(sdwAbs); } catch (e) {}
+      if (!sdwStat || !sdwStat.isDirectory()) {
+        throw new Error(`Cannot create git worktree: state root "${normalizePath('.sdw')}" is not a writable directory.`);
+      }
+      try {
+        fs.accessSync(sdwAbs, fs.constants.W_OK | fs.constants.X_OK);
+      } catch (accessErr) {
+        throw new Error(`Cannot create git worktree: worktree root "${normalizePath('.sdw/worktrees')}" is not writable.`);
+      }
+    }
+  }
+
+  return { root, worktreeRootAbs };
+}
+
+/**
+ * Preflights a single task worktree path and branch without creating either.
+ */
+function preflightTaskWorktree(targetRoot, runId, taskId) {
+  const root = targetRoot ? path.resolve(targetRoot) : process.cwd();
+  preflightWorktreeEnvironment(root);
   const worktreeRel = `.sdw/worktrees/${runId}/${taskId}`;
   const worktreeAbs = path.join(root, worktreeRel);
   const taskBranch = `task/${runId}/${taskId}`;
 
-  const baseCommit = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+  if (fs.existsSync(worktreeAbs)) {
+    throw new Error(`Worktree path collision: "${normalizePath(worktreeRel)}" already exists for task ${taskId}; refusing to overwrite or delete it.`);
+  }
 
-  const addProc = spawnSync('git', ['worktree', 'add', worktreeRel, '-b', taskBranch, 'HEAD'], {
+  const branchProc = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${taskBranch}`], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  if (branchProc.status === 0) {
+    throw new Error(`Worktree branch collision: task branch "${taskBranch}" already exists for task ${taskId}; refusing to delete or overwrite it.`);
+  }
+
+  return { root, worktreeRel: normalizePath(worktreeRel), worktreeAbs: normalizePath(worktreeAbs), branch: taskBranch };
+}
+
+/**
+ * Creates an isolated git worktree for a task branching from the primary tree HEAD.
+ */
+function createTaskWorktree(targetRoot, runId, taskId, options = {}) {
+  const preflight = preflightTaskWorktree(targetRoot, runId, taskId);
+  const { root, worktreeRel, worktreeAbs, branch: taskBranch } = preflight;
+
+  let baseCommit = options && typeof options.baseCommit === 'string' && options.baseCommit.trim()
+    ? options.baseCommit.trim()
+    : null;
+  if (!baseCommit) {
+    const baseProc = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    if (baseProc.error || baseProc.status !== 0 || !String(baseProc.stdout || '').trim()) {
+      throw new Error(`Cannot create git worktree at ${worktreeRel}: unable to resolve HEAD commit in the git repository.`);
+    }
+    baseCommit = String(baseProc.stdout).trim();
+  }
+
+  try {
+    fs.mkdirSync(path.dirname(worktreeAbs), { recursive: true });
+  } catch (mkdirErr) {
+    throw new Error(`Cannot create git worktree at ${worktreeRel}: worktree root is not writable (${mkdirErr.message}).`);
+  }
+
+  const addProc = spawnSync('git', ['worktree', 'add', worktreeRel, '-b', taskBranch, baseCommit], {
     cwd: root,
     encoding: 'utf8'
   });
 
   if (addProc.status !== 0) {
-    throw new Error(`Failed to create git worktree at ${worktreeRel}: ${addProc.stderr || 'git worktree add error'}`);
+    throw new Error(`Failed to create git worktree at ${worktreeRel}: ${String(addProc.stderr || '').trim() || 'git worktree add error'}`);
   }
 
   return {
-    worktreeRel: normalizePath(worktreeRel),
-    worktreeAbs: normalizePath(worktreeAbs),
+    taskId,
+    worktreeRel,
+    worktreeAbs,
+    path: worktreeRel,
     branch: taskBranch,
     baseCommit
   };
@@ -303,12 +647,22 @@ function captureDispatchBaseline(root) {
       const absPath = path.resolve(cwd, relPath);
       if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
         hashes[relPath] = crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+      } else {
+        // Deleted (or non-file) at dispatch: record null so an unchanged
+        // inherited deletion is distinguishable from a path whose content
+        // was never captured.
+        hashes[relPath] = null;
       }
     } catch (e) {
-      // Unreadable at dispatch: treat as changed, never as inherited dirt.
+      // Unreadable at dispatch: no hash entry, so never inherited dirt.
     }
   }
-  return { dirty, hashes };
+  let head = null;
+  try {
+    const proc = spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    if (proc.status === 0 && proc.stdout && proc.stdout.trim()) head = proc.stdout.trim();
+  } catch (e) {}
+  return { dirty, hashes, head };
 }
 
 function hashFile(root, relPath) {
@@ -319,6 +673,79 @@ function hashFile(root, relPath) {
   } catch (e) {
     return null;
   }
+}
+
+/**
+ * Whether tracked paths changed since a dispatch baseline (spec 00123 review).
+ *
+ * Compares `git diff --name-only` against the baseline HEAD (falling back to
+ * HEAD for legacy baselines) so staged and unstaged edits, staged new files,
+ * deletions, and edits committed after dispatch all count. Untracked paths
+ * never appear in that diff and are ignored, mirroring Step 6 tracked-only
+ * capture. A baseline-dirty path whose current hash still matches the
+ * dispatch hash (including null for a path already deleted at dispatch) is
+ * inherited dirt, not a new change. A path captured without a hash is never
+ * inherited. Non-git workspaces have no tracked paths and report false; a
+ * git diff that cannot run fails closed with true.
+ */
+function hasNewTrackedChanges(root, baseline) {
+  const cwd = root ? path.resolve(root) : process.cwd();
+  if (!fs.existsSync(path.join(cwd, '.git'))) return false;
+  const baselineDirty = new Set(Array.isArray(baseline && baseline.dirty) ? baseline.dirty.map(normalizePath) : []);
+  const baselineHashes = new Map();
+  if (baseline && baseline.hashes && typeof baseline.hashes === 'object') {
+    for (const [relPath, hash] of Object.entries(baseline.hashes)) {
+      baselineHashes.set(normalizePath(relPath), hash);
+    }
+  }
+  const target = baseline && typeof baseline.head === 'string' && baseline.head.trim() ? baseline.head.trim() : 'HEAD';
+  const diffProc = spawnSync('git', ['diff', '--name-only', '-z', target, '--'], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  if (diffProc.status !== 0) return true;
+  const changedPaths = String(diffProc.stdout || '').split('\0')
+    .map(p => p.trim())
+    .filter(Boolean)
+    .map(p => normalizePath(p.replace(/^"(.*)"$/, '$1')).replace(/^\.\//, ''));
+  for (const relPath of changedPaths) {
+    if (baselineDirty.has(relPath) && baselineHashes.has(relPath)
+      && baselineHashes.get(relPath) === hashFile(cwd, relPath)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a task worktree carries changes a no-change claim must not skip
+ * (spec 00123 review): any `git status --porcelain` entry (tracked edits,
+ * staged files, untracked files) or a worktree HEAD that has diverged from
+ * the primary HEAD through commits made inside the worktree. A status or
+ * rev-parse that cannot run fails closed with true.
+ */
+function hasWorktreeChanges(worktreeAbs, primaryRoot) {
+  if (!worktreeAbs || !fs.existsSync(worktreeAbs)) return false;
+  const statusProc = spawnSync('git', ['status', '--porcelain'], {
+    cwd: worktreeAbs,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  if (statusProc.status !== 0) return true;
+  if (String(statusProc.stdout || '').trim()) return true;
+  if (primaryRoot) {
+    const revParse = (cwd) => {
+      const proc = spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      return proc.status === 0 && proc.stdout ? proc.stdout.trim() : null;
+    };
+    const worktreeHead = revParse(worktreeAbs);
+    const primaryHead = revParse(primaryRoot);
+    if (!worktreeHead || !primaryHead) return true;
+    if (worktreeHead !== primaryHead) return true;
+  }
+  return false;
 }
 
 /**
@@ -412,16 +839,23 @@ function integrateTaskWorktree(options) {
   const root = targetRoot ? path.resolve(targetRoot) : process.cwd();
 
   // 1. Commit inside task worktree (argv form: no shell interpolation of specSlug/taskId)
-  const addProc = spawnSync('git', ['add', '-A'], { cwd: taskWorktreeAbs, stdio: 'ignore' });
+  const addProc = spawnSync('git', ['add', '-A'], {
+    cwd: taskWorktreeAbs,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
   if (addProc.status !== 0) {
-    throw new Error(`Failed to stage changes for task ${taskId} in worktree ${taskWorktreeRel}.`);
+    const stderr = String(addProc.stderr || '').trim();
+    throw new Error(`Failed to stage changes for task ${taskId} in worktree ${taskWorktreeRel}.${stderr ? ` ${stderr}` : ''}`);
   }
   const commitProc = spawnSync('git', ['commit', '-m', `task(${specSlug}): ${taskId}`], {
     cwd: taskWorktreeAbs,
-    stdio: 'ignore'
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
   });
   if (commitProc.status !== 0) {
-    throw new Error(`Failed to commit changes for task ${taskId} in worktree ${taskWorktreeRel}.`);
+    const stderr = String(commitProc.stderr || '').trim();
+    throw new Error(`Failed to commit changes for task ${taskId} in worktree ${taskWorktreeRel}.${stderr ? ` ${stderr}` : ''}`);
   }
   const revProc = spawnSync('git', ['rev-parse', 'HEAD'], {
     cwd: taskWorktreeAbs,
@@ -433,30 +867,106 @@ function integrateTaskWorktree(options) {
   const taskCommitSha = String(revProc.stdout).trim();
 
   // 2. Cherry-pick into primary tree (argv form: commit SHA passed without shell)
-  const cherryProc = spawnSync('git', ['cherry-pick', taskCommitSha], { cwd: root, stdio: 'ignore' });
+  const cherryProc = spawnSync('git', ['cherry-pick', taskCommitSha], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
   if (cherryProc.status !== 0) {
-    // Preserves worktree for inspection on conflict
-    const conflictErr = new Error(`Cherry-pick conflict during integration of task ${taskId} (commit ${taskCommitSha}). Worktree preserved at ${taskWorktreeRel}.`);
+    // Preserves worktree for inspection on conflict; abort only the primary
+    // cherry-pick so the primary tree returns to its pre-integration state.
+    const stderr = String(cherryProc.stderr || '').trim();
+    let conflictFiles = [];
+    try {
+      const unmerged = spawnSync('git', ['diff', '--name-only', '--diff-filter=U'], {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore']
+      });
+      if (unmerged.status === 0 && unmerged.stdout) {
+        conflictFiles = String(unmerged.stdout).split('\n').map(line => line.trim()).filter(Boolean);
+      }
+    } catch (e) {}
+    spawnSync('git', ['cherry-pick', '--abort'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const conflictErr = new Error(`Cherry-pick conflict during integration of task ${taskId} (commit ${taskCommitSha}). Worktree preserved at ${taskWorktreeRel}.${stderr ? ` ${stderr}` : ''}`);
     conflictErr.isConflict = true;
     conflictErr.commitSha = taskCommitSha;
+    conflictErr.conflictFiles = conflictFiles;
     throw conflictErr;
   }
 
-  // 3. Safe cleanup of worktree and branch (argv form: no shell interpolation)
-  try {
-    const rmProc = spawnSync('git', ['worktree', 'remove', taskWorktreeRel], { cwd: root, stdio: 'ignore' });
-    if (rmProc.status !== 0) throw new Error('git worktree remove failed');
+  // 3. Conservative cleanup: remove the worktree only after verified
+  // integration (the cherry-pick above) and observed cleanliness, then delete
+  // the branch only after the worktree is gone. Any refusal preserves both the
+  // worktree and branch and is returned for orphan recording.
+  const cleanup = {
+    worktreeRemoved: false,
+    branchesDeleted: [],
+    branchesRemaining: [],
+    pruneRequired: false,
+    reason: null
+  };
+  let worktreeClean = false;
+  const statusProc = spawnSync('git', ['status', '--porcelain', '--untracked-files=all'], {
+    cwd: taskWorktreeAbs,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  if (statusProc.error || statusProc.status !== 0) {
+    cleanup.reason = 'unable to verify task worktree cleanliness';
+  } else if (String(statusProc.stdout || '').trim() !== '') {
+    cleanup.reason = 'task worktree contains uncommitted or untracked changes';
+  } else {
+    worktreeClean = true;
+  }
+  if (worktreeClean) {
+    const rmProc = spawnSync('git', ['worktree', 'remove', taskWorktreeRel], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    if (rmProc.status === 0) {
+      cleanup.worktreeRemoved = true;
+    } else {
+      cleanup.reason = String(rmProc.stderr || '').trim() || 'git worktree remove refused';
+    }
+  }
+  if (cleanup.worktreeRemoved) {
     // The cherry-pick above integrated the task commit as a new SHA, so the task
-    // branch tip is never an ancestor of HEAD: `-d` would always refuse (AC13).
-    const delProc = spawnSync('git', ['branch', '-D', taskBranch], { cwd: root, stdio: 'ignore' });
-    if (delProc.status !== 0) throw new Error('git branch delete failed');
-  } catch (rmErr) {
-    console.warn(`[sdw-run] Warning: Failed to cleanly remove worktree ${taskWorktreeRel}: ${rmErr.message}`);
+    // branch tip is not an ancestor of HEAD; deleting it is safe only after the
+    // verified cherry-pick and clean worktree removal above.
+    const delProc = spawnSync('git', ['branch', '-D', taskBranch], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    if (delProc.status === 0) {
+      cleanup.branchesDeleted.push(taskBranch);
+    } else {
+      cleanup.branchesRemaining.push(taskBranch);
+      cleanup.pruneRequired = true;
+      cleanup.reason = String(delProc.stderr || '').trim() || 'git branch delete failed';
+    }
+  } else {
+    const branchCheck = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${taskBranch}`], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    if (branchCheck.status === 0) cleanup.branchesRemaining.push(taskBranch);
+    cleanup.pruneRequired = true;
+  }
+  if (cleanup.pruneRequired && !cleanup.reason) {
+    cleanup.reason = 'worktree cleanup refused; preserved for manual inspection';
+  }
+  if (cleanup.pruneRequired) {
+    console.warn(`[sdw-run] Warning: Failed to cleanly remove worktree ${taskWorktreeRel}${cleanup.reason ? `: ${cleanup.reason}` : ''}. Preserving worktree and branch for inspection.`);
   }
 
   return {
     commitSha: taskCommitSha,
-    integrated: true
+    integrated: true,
+    cleanup
   };
 }
 
@@ -515,6 +1025,7 @@ function executeTaskCommand(options) {
 
   // SDW variables (AC23)
   filteredEnv.SDW_TASK_ID = task.id;
+  filteredEnv.SDW_TASK_ROLE = task.role || '';
   filteredEnv.SDW_PROMPT_FILE = absPromptFile;
   filteredEnv.SDW_EVIDENCE_FILE = absEvidenceFile;
   filteredEnv.SDW_WORKING_DIR = absWorkingDir;
@@ -566,11 +1077,17 @@ function executeTaskCommand(options) {
 }
 
 module.exports = {
+  normalizePromptPaths,
+  applyCommandModeReportContract,
   renderTaskPrompt,
   collectModifiedPaths,
   captureDispatchBaseline,
   hashFile,
+  hasNewTrackedChanges,
+  hasWorktreeChanges,
   checkTaskDependencies,
+  preflightWorktreeEnvironment,
+  preflightTaskWorktree,
   createTaskWorktree,
   checkTaskChanges,
   integrateTaskWorktree,

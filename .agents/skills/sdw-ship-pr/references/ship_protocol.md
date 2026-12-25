@@ -14,7 +14,8 @@ Before publishing branches or creating remote pull requests, `sdw-ship-pr` evalu
 | `prePrDiscovery` | string | `block` | Prepare-obligation discovery mode: `block`, `warn`, or `off` (absent resolves to `block`) | Unacknowledged rows in `block` halt ship (exit 1) |
 | `prePrCommand` | string | null | Shell command to execute (e.g. `npm run lint` or custom verify script) | Non-zero exit code halts ship |
 | `requiredBuild` | boolean | false | If true, runs `npm run build` or project build command | Build failure halts ship |
-| `runAllTests` | boolean | false | If true, runs `npm test` or full test suite | Test failure halts ship |
+| `runAllTests` | boolean | false | If true, the Step 8 ship gate runs `npm test` or the full test suite regardless of `verification.testScope` (during-run gates instead select the affected tests for the changed delta; `sdw-run --full-tests` forces full at Step 4 and locks into run state). Skipped when `enableTestingFeatures` is false | Test failure halts ship |
+| `enableTestingFeatures` | boolean | false | Global master toggle for testing features. When false, test gate is skipped on the pre-PR board with status 'skipped', during-run test gates keep the same skipped reason without invoking the affected selector, and post-PR review fix loops skip test execution | N/A |
 | `securityChecksEnabled` | boolean | true | Delegates to `sdw-security-checks` over the worktree for credentials, private keys, or exposed tokens | Leak detection or scanner failure halts ship |
 | `reviewFixCommand` | string | null | Command that applies review-thread fixes before the convergence loop resolves threads | Unset: active threads are reported as `review_pending`, never auto-resolved without verified fix |
 
@@ -22,12 +23,16 @@ Before publishing branches or creating remote pull requests, `sdw-ship-pr` evalu
 
 When `--run-id` is supplied, `sdw-ship-pr` loads `.sdw/state/{runId}.state.json` (honoring the configured `stateDir`) and refuses the branch push and pull request creation unless:
 
-- Step 4 (`code_review`) is `completed`;
+- Step 4 (`code_review`) is `completed`; a failed fault-injection gate leaves Step 4 `failed` with `blockedGate: faultInjection`, so this existing Step 4 check refuses shipping;
 - Step 6 (`conformance_score`) is `completed`;
 - Step 7 (`delegated_review`) is `completed` when review runs for the ship (`scmCodeReviewEnabled` or `--poll-pr`, with an SCM provider other than `none`);
-- `state.score` is present and `>= scoreMin` (default `8`).
+- `state.score` is present and `>= scoreMin` (default `9`).
 
 A missing, unreadable, or malformed run state fails closed with exit code `1` before any push or pull request call. Without `--run-id`, the gate is not applicable and the board records `runState: skipped`; standalone shipping stays allowed.
+
+### 1.1.1 Step 4 Test-Gate Record (spec 00178)
+
+When `--spec <slug>` is supplied and the test gate is otherwise due, `sdw-ship-pr` reads `.sdw/state/{specSlug}.gate-record.json` (honoring the configured `stateDir`) and compares its recorded `treeHash` with a fresh hash of HEAD plus tracked, staged, and untracked non-ignored files (excluding `.sdw/state`, worktrees, sandbox, and `.git`). With `status: "passed"`, a matching version, gate, slug, and hash, the local test command is skipped, the `tests` board row records `skipped` with evidence naming the identical tree hash, and the decision is reported as `testGateReuse` in JSON output. This applies both to delegated runs (`--run-id`, where `--skip-tests` retains its existing meaning) and standalone runs without `--run-id`. A missing, unreadable, malformed, wrong-version, wrong-slug, non-passing, or hash-mismatched record reruns `verification.testCommand` fail-closed. CI workflows and checks are untouched and remain the independent final gate.
 
 ### 1.2 Prepare-Obligation Discovery and `--ack-prepare`
 
@@ -55,10 +60,20 @@ Every evaluated pre-PR check contributes one `prePrBoard` row, in evaluation ord
 | `security` | `securityChecksEnabled` scan of the worktree |
 | `runState` | the `--run-id` evidence gate |
 | `discovery` | the prepare-obligation scan and acknowledgement |
+| `closing-reference` | the tracker closing-reference gate (only when a supported tracker `source` is declared) |
 
-Each row carries `check`, `status` (`pass`, `fail`, or `skipped`), and `evidence`. Checks disabled by configuration and paths not evaluated record `skipped` with the reason as evidence. All rows are evaluated before the refusal, so one run shows every unmet obligation; the JSON report carries the complete board, including on failure.
+Each row carries `check`, `status` (`pass`, `warn`, `fail`, or `skipped`), and `evidence`. Checks disabled by configuration and paths not evaluated record `skipped` with the reason as evidence. All rows are evaluated before the refusal, so one run shows every unmet obligation; the JSON report carries the complete board, including on failure.
 
-Without `--json`, each row is logged and the board prints as a Markdown table before the push; with `--json`, the table is suppressed and stdout stays parseable JSON. `--dry-run` evaluates the read-only gates (`runState`, `discovery`), records the configured command gates as `skipped` for `dry-run`, and performs no push, no pull request creation, and no run-state write.
+Without `--json`, each row is logged and the board prints as a Markdown table before the push; with `--json`, the table is suppressed and stdout stays parseable JSON. `--dry-run` evaluates the read-only gates (`runState`, `discovery`, `closing-reference`), records the configured command gates as `skipped` for `dry-run`, and performs no push, no pull request creation, and no run-state write.
+
+### 1.4 Closing-Reference Gate (`closing-reference`)
+
+When the specification selected by `--spec` declares a supported tracker `source` (`github` or `azure-devops`), the closing reference is mandatory and the gate fails closed:
+
+- The row records `pass` with the resolved keyword when `sourceIssue` (or `id`) resolves one.
+- The row records `fail` and refuses the push and pull request creation with exit code `1` when the tracker source resolves no closing reference; the report carries `issueLink.present: false` and `closingReference: { resolved: false, allowMissing: false, warning }`.
+- `--allow-missing-closing-reference` downgrades the row to `warn`, records `closingReference: { resolved: false, allowMissing: true, warning }`, and continues shipping. The unresolved reference stays visible in the JSON report and console warning.
+- A specification without a tracker source (or with an unsupported one), a missing specification, or an unreadable specification emits no row and never fails the ship.
 
 ---
 
@@ -70,6 +85,11 @@ Without `--json`, each row is logged and the board prints as a Markdown table be
 - When `pushDelivery: false` and `--push` is omitted:
   - Skips remote push. If the branch has never been pushed to the remote origin, remote SCM PR creation will require push.
 
+### 2.1 Working Tree Preservation and Zero Work Loss
+- **Surgical Staging:** When `--push` stages pending working-tree changes before pushing, it commits only run-owned files (`runFiles` and `approvedDirtyFiles`). Unowned files (such as newly authored specs, drafts in `.sdw/specs/`, or unrelated developer modifications) are explicitly excluded and left dirty in the working tree.
+- **Never Reset or Clean:** `sdw-ship-pr` must never execute `git reset --hard` or `git clean -fd`. Unrelated dirty files must never be discarded.
+- **Safe Preservation:** If a branch operation requires a clean working tree, unowned modifications must be safely stashed with an informative message (`git stash push -u -m "sdw-ship-pr-preserve-..."`) and restored after the operation completes.
+
 ---
 
 ## 3. Pull Request Creation & Idempotency
@@ -80,6 +100,7 @@ Without `--json`, each row is logged and the board prints as a Markdown table be
    - Reads `scmProvider` from `.sdw/config.json`.
    - If `none`: PR creation is skipped. Standalone delivery is marked complete locally.
    - If `github` or `ado`: SCM CLI capability (`gh` or `az`) is verified.
+   - **Already-Merged Observation (spec 00180):** Before the pre-PR gates run, the provider queries pull requests for the head into the base in all states (`gh pr list --state all` / `az repos pr list --status all`). When a MERGED PR exists for the exact head, ship-pr reports that PR's number and URL, records `mergedPrObserved: true`, and exits 0 without running gates or calling `createPullRequest`. With `--run-id`, the merged PR identity is persisted in Step 8 output on the normal delivery path. OPEN or CLOSED-unmerged PRs and branches with no PR keep the existing gates and create/reuse flow. A missing run state still fails closed through the run-state gate. Dry-run reports the merged PR without writing run state or mutating the remote.
 2. **Idempotent Reuse & Active PR Adaptation:**
    - Queries open pull requests matching head branch into base branch (`gh pr list --head ...` or `az repos pr list --source-branch ...`).
    - If an open PR already exists, reuses the existing PR number and URL without creating duplicates.
@@ -87,15 +108,37 @@ Without `--json`, each row is logged and the board prints as a Markdown table be
    - **Non-blocking Adaptation:** While amending an active PR undergoing code review or awaiting approval is not a recommended practice, the system adapts as a non-blocking operation rather than halting or failing. If review convergence ends while checks or approvals are pending, it records `shipStatus: review_pending`, marks delivery completed in state, and exits 0 cleanly.
 3. **Creation Payload:**
    - `title`: Enriched by default from `git log {base}..{head}` and spec title (`feat({specSlug}): deliver {specTitle} ({n} commits)` or `feat({head}): {firstSubject} (+n more)`); explicit `--title` overrides.
-   - `body`: Markdown with `## Summary`, `## Commits` (sha/subject/author/date), `## Features` grouped (Features/Fixes/Other), `## Files changed` (`git diff --name-status`), and `## Verification` (gates from config). Explicit `--body` overrides; empty git context falls back to legacy one-liner.
-4. **Issue Linkage (spec 00051):**
-   - Looks up `.sdw/specs/<specSlug>.md` from `--spec`; `id` and `source` come from the frontmatter and are parsed with a regex, with no YAML dependency.
-   - Provider mapping lives in one table: `github` → `Closes #<id>`, `azure-devops` → `Fixes AB#<id>`; `local`, `null`, and any other `source` emit nothing.
+   - `body`: Markdown with `## Summary`, `## Delivery summary` (when derivable from the selected specification; see §3.1), `## Commits` (sha/subject/author/date), `## Features` grouped (Features/Fixes/Other), `## Files changed` (`git diff --name-status`), and `## Verification` (gates from config). Explicit `--body` overrides; empty git context falls back to legacy one-liner.
+4. **Issue Linkage (spec 00051, spec 00080):**
+   - Looks up `.sdw/specs/<specSlug>.md` from `--spec`; `id`, `source`, and the optional coordinates `sourceIssue`, `sourceRepo`, `sourceOrg`, `sourceProject`, and `sourceUrl` come from the frontmatter and are parsed with a regex, with no YAML dependency.
+   - Provider mapping lives in one table: `github` → `Closes <sourceRepo>#<sourceIssue>` when `sourceRepo` is present, otherwise `Closes #<sourceIssue|id>`; `azure-devops` → `Fixes AB#<sourceIssue|id>`; `local`, `null`, and any other `source` emit nothing. `sourceOrg`, `sourceProject`, and `sourceUrl` are provenance only and never interpolated into the keyword.
    - The closing line ends the `## Summary` block, before `## Commits`; no placeholder exists when the link is absent.
-   - On reuse, every existing `^(Closes|Fixes|Resolves)\s+(AB)?#\d+\b` line is dropped before the current keyword is appended, so the body carries it exactly once. When the existing body cannot be read, the amendment is appended with exactly one keyword.
+   - On reuse, every existing `^(Closes|Fixes|Resolves)\s+(?:<owner>/<repo>)?\s*(AB)?#\d+\b` line is dropped before the current keyword is appended, so the body carries it exactly once, including the qualified `Closes <owner>/<repo>#<n>` form and mixed case. When the existing body cannot be read, the amendment is appended with exactly one keyword.
+   - A tracker specification that declares `github` or `azure-devops` but resolves no closing reference fails the `closing-reference` gate; `--allow-missing-closing-reference` records a warning and continues (see §1.4).
    - A missing or unreadable specification, or an unsupported provider, omits the keyword, records `issueLink.present: false`, and never fails the ship.
    - `--dry-run` prints the assembled body, keyword included, and issues no pull-request create or edit command.
-   - `--json` reports `issueLink: { id, provider, keyword, present }` on success and failure.
+   - `--json` reports `issueLink: { id, provider, keyword, present }` plus any declared coordinates on success and failure.
+
+### 3.1 Delivery Summary Section (Spec 00175)
+
+When `sdw-ship-pr` generates a pull-request body from `--spec` without an explicit `--body`, it renders a `## Delivery summary` section between `## Summary` and `## Commits`. The section is derived deterministically from the selected specification text:
+
+- **Goal:** the `### Goal` prose from the human area beneath the title, limited to the first two sentences.
+- **User-visible change:** up to five bullets from `### User-visible change`.
+- **Acceptance criteria:** the acceptance-criteria count with a compact list or contiguous range from `### Acceptance Criteria` (for example `6 (AC1-AC6)`).
+- **Tracker item:** the resolved tracker item id when the specification declares a supported `source` and issue id.
+- **Split provenance:** when a split child names its parent specification and delivered range in the human area beneath the title, the parent specification and parent acceptance-criteria range (for example `00888-normal-spec (delivered parent AC3-AC7)`).
+
+The rendered delivery summary is bounded to at most 12 lines and 800 characters; overflow is trimmed while the commit list remains complete. Absent or unreadable specifications and missing human-area sections are omitted without leaving an empty `## Delivery summary` heading, so the remaining generated body stays unchanged. When a caller supplies an explicit pull-request body, it is preserved verbatim apart from the resolved closing keyword and the turbo disclosure, and never gains a generated delivery summary.
+
+### 3.2 State Artifacts Complement and Review Scope (spec 00223)
+
+`sdw-ship-pr` reads `includeStateArtifacts` (default `false`) from `.sdw/config.json` itself; no orchestrator flag is passed. While the key is `false` or absent, paths under the resolved `stateDir` are excluded from delivery commits, ship dirty commits, and pull request branches exactly as before, and generated PR bodies carry no state-artifact note. When the key is `true`:
+
+- Intermediate implementation commits (run Steps 4, 6, and 7 and the ship dirty-worktree commit) still exclude state artifacts in both modes; state paths listed in an approved dirty-file list or run files are reported as excluded.
+- After PR creation or reuse and before review convergence and optional merge, `sdw-ship-pr` adds one dedicated complement commit containing only the active delivery's artifacts under the expanded configured `stateDir` (run state file, `{stateDir}/{specSlug}/{runId}/` artifacts, spec gate record, this run's ship log; transient, sandbox, worktree, and unrelated historical state files excluded), force-adding gitignored files without editing `.gitignore`, and pushes it to the open PR head branch. With no PR in a real run (`scmProvider: none` or push off) the same local-only fallback commit is created on the feature branch and not pushed. Dry-run, sandbox, already-merged, and no-artifact cases record a skip with a reason and write nothing extra; a failed complement commit or push records `artifactCommit.ok: false` in the report and `steps[8].output.artifactCommit` and leaves the delivery result unchanged. The commit is a snapshot at complement time; later state persistence is not re-committed, and reruns create no duplicate empty commit.
+- The generated PR body gains a `## State artifacts` section naming the resolved `stateDir`, stating those paths are workflow execution artifacts included only to save them, are data rather than implementation, and are excluded from code review. SDW-owned code-review (`getChangedFiles`), judge (`collectRawDiff`/`collectDiff`/`getTouchedFiles`), and fixer sibling sweeps exclude the resolved `stateDir` in both modes (literal `.sdw/state` fallback when no config is loadable; sibling names such as `.sdw/stateful` never match).
+- Consumer CI is not config-aware: the shipped `.github/workflows/agentic-code-review.yml` exclude is the literal default `.sdw/state/**`, so a consumer with a custom `stateDir` must set its review exclude pattern to the configured `stateDir` (`<stateDir>/**`) itself. Sandbox (`.sdw/sandbox/**`) and worktrees (`.sdw/worktrees/**`) remain excluded regardless of the key.
 
 ---
 
@@ -122,12 +165,15 @@ When `scmCodeReviewEnabled: true` or `--poll-pr` is active, `sdw-ship-pr` execut
 
 ### 4.2 Settle Period & Status Polling
 - Waits for the pipeline to exist before waiting on it: after a push or a fresh PR, providers can leave the run queued with no check reported. Before each settle period, `provider.checkPrStatus(prNumber)` is polled until at least one check appears, bounded by `--checks-start-timeout` (default `30000`, `0` disables) and spaced by `--checks-start-interval` (default `5000`). The outcome is recorded as `reviewConvergence.checksStart = { detected, waitedMs, polls }`; a timeout only warns and hands the wait to the native watch or the poll interval.
-- Waits between rounds with the provider's native capability first: `provider.supportsNativeWatch()` selects `provider.watchPrChecks(prNumber, { intervalSeconds })` (GitHub runs `gh run watch <run-id> --exit-status` on the Actions runs behind the checks), which blocks until the runs finish instead of firing a shell timer. `--no-native-watch` disables it.
+- Waits between rounds with the provider's native capability first: `provider.supportsNativeWatch()` selects `provider.watchPrChecks(prNumber, { intervalSeconds })` (GitHub derives run ids from the PR check rollup and runs `gh run watch <run-id> --exit-status` on the Actions runs behind the checks, bounded by a per-run executor timeout defaulting to 600000 ms so a queued or never-started run cannot hang the loop forever), which blocks until the runs finish instead of firing a shell timer. Azure DevOps reports `supportsNativeWatch() === false`, so its convergence always uses the bounded poll-interval fallback below; the per-run timeout bound applies to the GitHub native watch. Gitea is not a supported `scmProvider` (the factory accepts only `github`/`ado`/`none`); see `scm_contract.md` §3. `--no-native-watch` disables it.
 - Falls back to waiting `--poll-interval` milliseconds between rounds (default `20000`) when the provider, the CLI, or the flag is unavailable.
 - Runs up to `--max-iterations` convergence rounds (default `3`).
 - Polls `provider.checkPrStatus(prNumber)` and `provider.listReviewThreads(prNumber)`.
-- If all checks pass and `activeCount === 0`, marks review converged.
-
+- If all checks pass and `activeCount === 0`, waits one settle period and re-reads status/threads; only two consecutive all-pass snapshots mark review converged. The settle is bounded and non-zero even on the native-watch path: a native watch that returns immediately for already-finished runs counts toward, but never replaces, a minimum settle of `max(--poll-interval, 1000)` ms before the confirmation snapshot, so a check not yet associated with the PR head can appear. The same confirmation gate applies after a thread-resolution pass, not only to the primary round snapshot.
+- Unknown/non-terminal check states are pending, never passed; only known terminal pass states count (`pass`, `passed`, `success`, `successful`, `succeeded`, `neutral`, `skipped`, `skipping`, and Azure DevOps `approved`/`notApplicable`). A provider reporting no checks or no policies is not passed.
+- Azure DevOps consequence: a repository without branch policies reports an empty policy list, which is pending under the rule above, so convergence can never succeed: the loop exhausts `--max-iterations` and ends `review_pending` with `success: false`. This is indistinguishable from policies not associated yet (both are pending); configure branch policies on the target branch if Azure DevOps convergence must be able to pass.
+- `reviewConvergence.checksStart` keeps the earliest successful detection: a later settle wait that times out (`detected: false`) never overwrites a recorded `{ detected: true, waitedMs, polls }`.
+- Live progress: ship-pr mirrors every `log`/`warn` line to `{stateDir}/ship-pr-<runId>.log` when a run id is present, else `{stateDir}/ship-pr-<specSlug>.log`; dry-run or no identity writes no file. sdw-run forwards ship-pr stderr live and announces the same path before spawning.
 ### 4.2b Concurrent-Push Preemption Adaptation
 Concurrent pushes to the shipped head branch while polling are an allowed event, not a failure. The loop adapts instead of halting:
 - **Superseded checks are not failures:** `cancelled` and `cancel` states are reported as `supersededChecks` and waited out. Only `fail`, `failure`, `action_required`, and the terminal `timed_out`/`startup_failure` states feed the fixer/blocker path, since those indicate a run that executed and failed (or never started) rather than one replaced by a newer push. A superseded `state` takes precedence over a coarse `bucket` value.
@@ -138,6 +184,7 @@ Concurrent pushes to the shipped head branch while polling are an allowed event,
 When active review threads or failing checks are detected:
 1. **Analyze Root Cause & Defect Class:** Do not treat review comments as isolated line bugs. Name the underlying defect class (e.g. missing boundary check, unhandled promise rejection, type conversion issue, unrequested scope).
 2. **Proactive Sibling Sweep:** Grep the pull request diff and sibling modules for identical anti-patterns. If the reviewer flagged an issue in one file, proactively inspect and fix the same issue across all related files in the change.
+   - **Same-class sweep (bounded):** After fixing the reported finding, sweep the same function/area for other shapes of the same defect class: enumerate variants considered, fix any in-fence gap with a regression test, and list shapes-considered in the evidence summary. Out-of-fence suspicions are noted in the summary only, not fixed; fence rules still win and this is not an open-ended refactor license.
 3. **Surgical Scope Enclosure:** Apply minimal fixes satisfying acceptance criteria and `sdw-rules` simplicity first. Avoid drive-by refactorings or speculative abstractions.
 4. **Execution Methods:**
    - **Agent / Subagent Mode:** When an AI agent executes `sdw-ship-pr` (standalone or via `sdw-run`), the agent directly performs the cooperative fix cycle, verifies with tests, commits, pushes, and calls `resolve-thread`.
@@ -160,6 +207,7 @@ Defect class: {defectClass}
 Proactive sweep: {proactiveFixed or "None (single instance)"}
 ```
 
+- **Model attribution footer:** the providers append `LLM model: <value>` verbatim. Ship-pr resolves the value before posting: an explicit `--model <canonical-id>` on `resolve-thread` (or a dispatch-envelope model passed as `--model`) wins verbatim for any provider shape; otherwise the shared `resolveLlmConfig(config, role)` resolution supplies it (`ship` for convergence and `resolve-thread`, `fixer` when a delegated fixer resolution posts on its behalf). When no source yields a concrete canonical id (the role resolves to the inherit sentinel `current`), the footer renders exactly `LLM model: unknown - maybe <id> (detected in config.json)` with `<id>` the config-detected role value. The footer is never omitted and never shows a skill name as a model.
 - **GitHub:** Executed via GraphQL mutation atomically calling `addPullRequestReviewThreadReply` and `resolveReviewThread`.
 - **Azure DevOps:** Posts a reply comment via `pullRequestThreadComments` and updates thread status to `fixed` (`2`).
 
@@ -189,17 +237,21 @@ When invoked with `--json`, `sdw-ship-pr` emits JSON with the following structur
   "issueLink": {
     "id": "51",
     "provider": "github",
-    "keyword": "Closes #51",
-    "present": true
+    "keyword": "Closes owner/repo#51",
+    "present": true,
+    "sourceRepo": "owner/repo",
+    "sourceIssue": "51"
   },
+  "closingReference": { "resolved": true, "allowMissing": false, "keyword": "Closes owner/repo#51" },
   "pushed": true,
   "prePrBoard": [
     { "check": "prePrCommand", "status": "skipped", "evidence": "prePrCommand is not configured" },
     { "check": "build", "status": "skipped", "evidence": "requiredBuild is false" },
     { "check": "tests", "status": "pass", "evidence": "npm test exited 0" },
     { "check": "security", "status": "pass", "evidence": "sdw-security-checks found no blocking leak" },
-    { "check": "runState", "status": "pass", "evidence": "step 4, step 6 and step 7 completed; score 9 >= scoreMin 8" },
-    { "check": "discovery", "status": "pass", "evidence": "acknowledged via --ack-prepare: Ran the release checklist" }
+    { "check": "runState", "status": "pass", "evidence": "step 4, step 6 and step 7 completed; score 9 >= scoreMin 9" },
+    { "check": "discovery", "status": "pass", "evidence": "acknowledged via --ack-prepare: Ran the release checklist" },
+    { "check": "closing-reference", "status": "pass", "evidence": "Closes owner/repo#51 closes the declared github item" }
   ],
   "prepareDiscovery": "block",
   "prepareObligations": [],
@@ -208,7 +260,7 @@ When invoked with `--json`, `sdw-ship-pr` emits JSON with the following structur
     "runId": "run-00050",
     "stateFile": ".sdw/state/run-00050.state.json",
     "score": 9,
-    "scoreMin": 8,
+    "scoreMin": 9,
     "steps": { "4": "completed", "6": "completed", "7": "completed" },
     "codeReviewRequired": true,
     "passed": true,

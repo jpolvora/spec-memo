@@ -266,7 +266,7 @@ Writes are idempotent (a second identical `--write-mcp` reports `already configu
 
 Day-to-day vault ops (all **11** MCP tools + CLI extras) are documented as a project skill:
 
-- [`.agents/skills/ws-memo/SKILL.md`](.agents/skills/ws-memo/SKILL.md)
+- [`skills/ws-memo/SKILL.md`](skills/ws-memo/SKILL.md) (canonical source in this repo; installed into consumers under `.agents/skills/ws-memo/`)
 
 **Preferred install into a consumer repo:**
 
@@ -287,7 +287,7 @@ memo install-skills --scope global --host cursor,antigravity \
 # }
 ```
 
-`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `.agents/skills/ws-memo/` remains a fallback. **Setup** of `specMemo.enabled` in workflow-skills consumers remains [`ws-spec-memo`](https://github.com/jpolvora/workflow-skills) — do not duplicate that bridge here.
+`--host` is repeatable or CSV and supports Cursor, Antigravity/Gemini, Codex, OpenCode, and Claude Code. `--dry-run` or JSON without confirmation previews paths without writing. `skip`, `update`, and `force` control differing destinations; `update` refuses consumer-owned files. Manual copy/symlink of `skills/ws-memo/` into the consumer's `.agents/skills/ws-memo/` remains a fallback. **Setup** of the memory backend in SDW consumers remains `.sdw/config.json` `memory.backends.wsMemo` via `sdw-memory` — do not duplicate that bridge here.
 
 #### Optional agent lifecycle hooks
 
@@ -962,6 +962,24 @@ memo reconcile --clean-sidecars
 - **Doctor Cleanup:** `memo doctor --fix` automatically cleans obsolete sidecars whose bodies match the base record.
 - **Transactional Rollback:** Multi-record changeset applications use copy-on-write staging rollback journals; errors cleanly revert state without partial writes.
 
+
+---
+
+## Development workflow (SDW)
+
+This repository is developed with [Spec-Driven Workflow](https://github.com/jpolvora/spec-driven-workflow) (SDW): 18 `sdw-*` skills installed consumer-local under `.agents/skills/` (see `skills-lock.json`), workspace config in `.sdw/config.json`, and specifications of record in `.sdw/specs/` (registry: `index.specs.md`). SDW is a development-harness dependency only; the shipped `spec-memo` product has no SDW runtime dependency.
+
+```bash
+# Install all partners (18 sdw-* skills) into ./.agents/skills/
+npx skills add jpolvora/spec-driven-workflow --skill sdw-router --skill sdw-config --skill sdw-doctor --skill sdw-spec --skill sdw-run --skill sdw-batch --skill sdw-retro --skill sdw-monitor --skill sdw-yolo --skill sdw-rules --skill sdw-security-checks --skill sdw-code-review --skill sdw-fixer --skill sdw-memory --skill sdw-ship-pr --skill sdw-changelog --skill sdw-project --skill sdw-verify -a opencode -a cursor -y
+
+# Initialize/refresh the .sdw/ workspace and verify the installation
+node .agents/skills/sdw-config/scripts/sdw_config.cjs init
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+```
+
+Requires Node.js 22.20 or later (`.nvmrc` pins Node 22). The spec-memo-owned product skills `ws-memo` and `ws-session-tracking` live in `skills/` as canonical source and are redistributed to consumers via the npm package and `memo install-skills` (destinations remain `<consumer>/.agents/skills/ws-*`). The pre-SDW specification archive under `.agents/specs/` is historical record; new specs go in `.sdw/specs/`.
 
 ---
 

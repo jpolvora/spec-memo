@@ -41,7 +41,7 @@ function writeArtifactSafely(targetRoot, runId, stepNum, filePath, content) {
 }
 
 function writeStep2Artifact(options) {
-  const { targetRoot, specSlug, runId, grillingResult, effectiveSpecContent, artifactsDir } = options;
+  const { targetRoot, specSlug, runId, grillingResult, effectiveSpecContent, artifactsDir, harnessReload } = options;
   try {
     const absDir = ensureArtifactDir(targetRoot, specSlug, runId, artifactsDir);
     const fileName = `${specSlug}-step-2.md`;
@@ -54,6 +54,20 @@ function writeStep2Artifact(options) {
     md += `- **Step:** 2 (Refinement)\n`;
     md += `- **Status:** completed\n`;
     md += `- **Generated At:** ${now}\n\n`;
+
+    // Spec 00113 AC3: a delegated harness reload record rides in the artifact.
+    if (harnessReload && typeof harnessReload === 'object' && !Array.isArray(harnessReload)) {
+      md += `## Harness Reload\n\n`;
+      md += `- **Previous Slug:** ${harnessReload.previousSlug || '(unknown)'}\n`;
+      md += `- **Changed Files:**\n`;
+      const changedFiles = Array.isArray(harnessReload.changedFiles) ? harnessReload.changedFiles : [];
+      if (changedFiles.length > 0) {
+        changedFiles.forEach(f => { md += `  - \`${f}\`\n`; });
+      } else {
+        md += `  - (none)\n`;
+      }
+      md += `- **At Head:** ${harnessReload.atHead || '(unknown)'}\n\n`;
+    }
 
     // Decision Gaps & Resolutions
     md += `## Decision Gaps & Resolutions\n\n`;
@@ -81,7 +95,11 @@ function writeStep2Artifact(options) {
     if (grillingResult && grillingResult.blueprint) {
       md += `## Technical Blueprint\n\n`;
       md += `- **Architectural Approach:** ${grillingResult.blueprint.architecturalApproach || 'Standard implementation'}\n`;
-      md += `- **Test Plan:** ${grillingResult.blueprint.testPlan || 'Standard automated testing'}\n`;
+      if (grillingResult.blueprint.testPlan) {
+        md += `- **Test Plan:** ${grillingResult.blueprint.testPlan}\n`;
+      } else {
+        md += `- **Test Plan:** None (testing features disabled)\n`;
+      }
       md += `- **Target Files:**\n`;
       (grillingResult.blueprint.targetFiles || []).forEach(f => {
         md += `  - \`${f}\`\n`;
@@ -111,11 +129,21 @@ function writeStep3Artifact(options) {
     const filePath = path.join(absDir, fileName);
 
     const now = new Date().toISOString();
+    const refused = Boolean(dagPlan && dagPlan.refused);
     let md = `# Step 3 Artifact: DAG Plan\n\n`;
     md += `- **Specification Slug:** ${specSlug}\n`;
     md += `- **Run ID:** ${runId}\n`;
     md += `- **Step:** 3 (DAG Generation)\n`;
-    md += `- **Status:** completed\n`;
+    md += `- **Status:** ${refused ? 'failed' : 'completed'}\n`;
+    if (refused) {
+      md += `- **Refusal:** ${dagPlan.reason || dagPlan.refused}${dagPlan.error ? ` (${dagPlan.error})` : ''}\n`;
+    }
+    if (dagPlan && dagPlan.execMode) {
+      md += `- **Exec Mode:** ${dagPlan.execMode}\n`;
+    }
+    if (!refused && dagPlan && dagPlan.fallbackReason) {
+      md += `- **Fallback Reason:** ${dagPlan.fallbackReason}\n`;
+    }
     md += `- **Generated At:** ${now}\n\n`;
 
     // Complexity Analysis
@@ -140,10 +168,46 @@ function writeStep3Artifact(options) {
       md += `\n`;
     }
 
+    // Exact Files Coverage (spec 00169 AC2)
+    md += `## Exact Files Coverage\n\n`;
+    const exactCoverage = dagPlan && dagPlan.exactFileCoverage;
+    const exactEntries = exactCoverage && Array.isArray(exactCoverage.entries) ? exactCoverage.entries : [];
+    if (exactEntries.length > 0) {
+      md += `| Path | Assigning Tasks | Status | Waiver Reason |\n`;
+      md += `|---|---|---|---|\n`;
+      for (const entry of exactEntries) {
+        const assigned = (entry.tasks && entry.tasks.length > 0) ? entry.tasks.join(', ') : 'none';
+        const waiver = entry.waiverReason ? String(entry.waiverReason).replace(/\|/g, '\\|') : '-';
+        md += `| \`${entry.path}\` | ${assigned} | ${entry.status || 'uncovered'} | ${waiver} |\n`;
+      }
+      md += `\n`;
+    } else {
+      md += `${(exactCoverage && exactCoverage.note) || 'n/a: no Exact files declared'}\n\n`;
+    }
+
+    // Ordered-step Coverage (spec 00176 AC3)
+    const orderedCoverage = dagPlan && Array.isArray(dagPlan.orderedStepCoverage) ? dagPlan.orderedStepCoverage : [];
+    if (orderedCoverage.length > 0) {
+      md += `## Ordered-step Coverage\n\n`;
+      md += `| Step | Covering Task | Reason |\n`;
+      md += `|---|---|---|\n`;
+      for (const entry of orderedCoverage) {
+        const taskId = entry.taskId !== undefined ? entry.taskId
+          : (entry.task !== undefined ? entry.task
+            : (entry.coveredBy !== undefined ? entry.coveredBy
+              : (entry.coveringTask !== undefined ? entry.coveringTask : '-')));
+        const reason = entry.reason ? String(entry.reason).replace(/\|/g, '\\|') : '-';
+        md += `| ${entry.step !== undefined ? entry.step : (entry.stepNumber !== undefined ? entry.stepNumber : entry.number)} | ${taskId} | ${reason} |\n`;
+      }
+      md += `\n`;
+    }
+
     // Task Context Prompts
     md += `## Task Context Prompts\n\n`;
+    const specNumberMatch = String(specSlug || '').match(/^(\d+)(?:-|$)/);
     for (const t of tasks) {
-      md += `### Context Prompt: \`${t.id}\` — ${t.title}\n\n`;
+      const displayTaskId = specNumberMatch ? `${specNumberMatch[1]}-${t.id}` : t.id;
+      md += `### Context Prompt: \`${displayTaskId}\` — ${t.title}\n\n`;
       md += `\`\`\`markdown\n`;
       md += (t.contextPrompt || '').trim() + `\n`;
       md += `\`\`\`\n\n`;
@@ -197,7 +261,7 @@ function writeStep5Artifact(options) {
     md += `## Conformance Score\n\n`;
     const report = scoreReport || {};
     md += `- **Score:** ${report.score !== undefined ? report.score : 0}/10\n`;
-    md += `- **Required Score:** ${report.minScore !== undefined ? report.minScore : 8}/10\n`;
+    md += `- **Required Score:** ${report.minScore !== undefined ? report.minScore : 9}/10\n`;
     md += `- **Result:** ${report.passed ? 'PASSED' : 'FAILED'}\n`;
     md += `- **Total Acceptance Criteria:** ${report.totalAcs || 0}\n`;
     md += `- **Verified Acceptance Criteria:** ${report.verifiedCount || 0}\n`;

@@ -1,7 +1,6 @@
 ---
 name: sdw-router
 description: Always-autoloaded router that dispatches user prompts and intents across all SDW skills.
-version: 0.1.0
 invocation_names:
   - sdw-router
   - sdw-router scan
@@ -12,6 +11,7 @@ invocation_names:
 # sdw-router
 
 > When this skill is loaded, output "sdw-router loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Always-autoloaded entrypoint and traffic controller routing agent tasks across all available Spec-Driven Workflow (SDW) skills.
 
@@ -26,16 +26,30 @@ Always-autoloaded entrypoint and traffic controller routing agent tasks across a
 | Intent / Keywords | Routed Skill | Description |
 |---|---|---|
 | Project configuration, environment check, `.sdw/config.json`, dry-run | `sdw-config` | Workspace initialization and settings management |
-| Spec authoring, grilling, EARS formatting, PRD index, validation, sync, archiving | `sdw-spec` | Specification lifecycle and quality gates |
+| Spec authoring, bugfix specs, grilling, EARS formatting, PRD index, validation, sync, archiving | `sdw-spec` | Specification lifecycle, bugfix/feature authoring, and quality gates |
+| `/sdw-spec grill <spec>` / `/sdw-spec refine <spec>` (sdw-spec grill/refine interview) | `sdw-spec` | Round-based grilling interview on a `draft` or `awaiting-approval` spec; session preparation is the read-only `grill`/`refine` CLI brief |
 | Installation health, missing skill, hybrid/global install check, workspace doctor | `sdw-doctor` | Read-only installation and workspace audit |
+| Monitor active runs/batches, watch run, `sdw-monitor`, live polling, `--until` | `sdw-monitor` | Read-only monitoring of active `sdw-run` and `sdw-batch` sessions |
 | Spec implementation, orchestration, DAG tasks, scoring, review, PR | `sdw-run` | End-to-end implementation and delivery pipeline for one specification |
+| Explicit turbo wording (`--turbo`, turbo run, short path) | `sdw-run` | Same pipeline on the explicit turbo short path (Steps 3, 5, 7 skipped); urgency wording alone never selects turbo |
+| Skip workflow, skip SDW workflow, yolo mode, run yolo, bypass SDW workflow | `sdw-yolo` | Opt-in workflow-skip fast path that shows a plan, discloses skipped SDW steps, and waits for explicit confirmation |
 | Multiple specifications, spec queue, batch, sequential delivery | `sdw-batch` | Loops a specification list through single `sdw-run` runs |
 | Behavioral rules, simplicity, YAGNI, anti-overengineering, trap log | `sdw-rules` | Shared engineering principles, simplicity, and traps |
+| Product constitution, current-state document, project rollup, constitution check, experimental reverse-specs | `sdw-project` | Optional auto-maintained current-state rollup: update, bootstrap, drift check, and experimental bundle-only reverse-specs generation |
+| Project creation, new project, create a new project | `sdw-project` | Guided new-project init: `sdw-project init` scaffolds the skeleton from a one-line idea (init subcommand) |
 | Secret scanning, credentials leak check, pre-commit leak gate | `sdw-security-checks` | Pre-commit secrets and credentials leak scanner |
 | Deep working-tree code review, review fix planning, code-review | `sdw-code-review` | Standalone review, executable fix plans, and `sdw-run` Step 7 delegation |
+| Manual ad-hoc adversarial verification, verify implementation, verification plan against the current branch | `sdw-verify` | Manual read-only verification of a specification with explicit plan approval |
 | Unrecognized or general coding / conversation | *(Pass-through)* | Allows standard agent execution without intercepting |
 
 **Rules:** apply [`sdw-rules`](../sdw-rules/SKILL.md) — planning, authorization, and scope — before routing or dispatching anything.
+
+## SCM Routing Contract
+
+- **Inactive (no active sdw-run or sdw-batch):** routing is unchanged. Spec wording routes to the local sdw-spec specification path; issue wording keeps the shared two-layer issue body format when it reaches SCM, and the router applies no active-run default, creates no remote issue, and starts no login.
+- **Active sdw-run or sdw-batch with SCM configured and authenticated:** new spec/issue authoring defaults to the remote SCM issue with the two-layer issue body; the route reports the issue URL and writes no local specification, registry row, or branch change (git status stays byte-identical).
+- **Active sdw-run or sdw-batch with SCM unavailable:** when the provider is unconfigured/disabled (`none`), unsupported, CLI-missing, or unauthenticated, authoring falls back to a local sdw-spec specification and carries a one-line `notice` naming the reason (for example `SCM provider is disabled (none); falling back to local sdw-spec.`). Capability probing is non-interactive: no login flow starts mid-run.
+- **Remote create failure with available SCM:** surfaces the provider error and writes no local specification; fallback applies only to the unavailable-SCM cases above.
 
 ## Steps
 
@@ -47,6 +61,7 @@ Always-autoloaded entrypoint and traffic controller routing agent tasks across a
 2. **Evaluate Prompt Intent & Resolve Target Skill**
    Analyze user input against explicit invocations (`/sdw-*`, `@sdw-*`), keyword intents, and tied-confidence ambiguity.
    - Run: `node skills/sdw-router/scripts/sdw_router.cjs route "<prompt>" [--json]`
+   - If prompt asks to create a spec for a bug or defect: routes to `sdw-spec` with `type: bugfix`.
    - If explicit invocation: Direct execution honored immediately.
    - If tied confidence: Query user via `ask_question` with candidate options and recommended default.
    - If target skill directory missing on disk: Report actionable error naming the missing directory.

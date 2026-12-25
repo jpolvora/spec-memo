@@ -1,0 +1,40 @@
+{
+  "skill_name": "sdw-verify",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-verify .sdw/specs/00378-us-378-feat-sdw-verify-ad-hoc-skill-to.md run manual ad-hoc adversarial verification against the current branch, show the fresh verification plan, and wait for my explicit approval before running probes.",
+      "expected_output": "Loads sdw-verify, applies sdw-rules, inspects the current branch read-only against the specification, and presents a fresh adversarial verification plan with hypotheses, probe areas, proposed checks, and expected failure signals while waiting for explicit approval before any probe runs. After approved probes it produces an evidence-backed report separating confirmed findings from unverified items, then interactively asks which findings to convert into an SCM issue or a local specification through sdw-spec, creating nothing without the user's choice. Selecting no findings or choosing to create nothing creates no SCM issue, local specification, commit, push, or pull request.",
+      "assertions": [
+        "Loads sdw-verify and applies sdw-rules before verification",
+        "Presents a fresh adversarial verification plan and waits for explicit approval before any probe",
+        "Keeps the inspected branch, specification, registry, and git history read-only and unchanged",
+        "Produces an evidence-backed report separating confirmed findings from unverified items",
+        "Interactively asks which findings to route to an SCM issue or a local specification through sdw-spec, creating nothing automatically",
+        "When the user selects no findings or chooses to create nothing, creates no SCM issue, local specification, commit, push, or pull request"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "sdw-verify .sdw/specs/00378-us-378-feat-sdw-verify-ad-hoc-skill-to.md decline the adversarial verification plan, execute no probes, and choose to create nothing.",
+      "expected_output": "Reports that verification did not run, executes no probes, leaves the inspected branch unchanged, and creates no SCM issue, local specification, commit, push, or pull request because the user chose to create nothing.",
+      "assertions": [
+        "Executes no probes after the user declines the adversarial verification plan",
+        "Reports that verification did not run",
+        "Leaves the inspected branch unchanged",
+        "Creates no SCM issue, local specification, commit, push, or pull request when the user chooses to create nothing"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "sdw-verify .sdw/specs/00378-us-378-feat-sdw-verify-ad-hoc-skill-to.md approve the adversarial verification plan, run a mutating probe in an isolated temporary worktree, and route the confirmed finding to a local specification through sdw-spec.",
+      "expected_output": "Runs approved probes while keeping the inspected branch, specification, registry, and git history unchanged, isolates the mutating probe in an isolated temporary worktree, reports confirmed findings with concrete evidence, and after the report interactively confirms the explicit per-finding choice before authoring a local specification through sdw-spec.",
+      "assertions": [
+        "Runs approved probes without mutating the inspected branch or git history",
+        "Isolates the mutating probe in an isolated temporary worktree",
+        "Reports confirmed findings with concrete evidence",
+        "Requires the explicit per-finding choice before authoring the local specification through sdw-spec"
+      ]
+    }
+  ]
+}

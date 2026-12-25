@@ -2,8 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { resolvePaths, readIndex, writeIndex, scanSpecsDir, findSpecGroupFiles, specGroupKey, parseSpecFilename, parseFrontmatter } = require('./spec_index.cjs');
-const { validateFile } = require('./validate_spec.cjs');
+const { resolvePaths, readIndex, writeIndex, scanSpecsDir, findSpecGroupFiles, specGroupKey, parseSpecFilename, parseFrontmatter, assertNoDuplicatePrefixCollisions } = require('./spec_index.cjs');
+const { validateFile, normalizePriority } = require('./validate_spec.cjs');
 
 function loadRunStates(stateDir) {
   const statesBySlug = new Map();
@@ -40,6 +40,10 @@ function syncIndex(options = {}) {
   const { indexPath, specsDir, stateDir } = resolvePaths(options.root);
   const dryRun = Boolean(options.dryRun || options['dry-run']);
 
+  // Fail closed on any pre-existing duplicate-prefix collision before rows can
+  // be merged or rows/files can be rewritten.
+  assertNoDuplicatePrefixCollisions(specsDir);
+
   let existingData = readIndex(options);
   let entries = [...existingData.entries];
 
@@ -57,7 +61,10 @@ function syncIndex(options = {}) {
   // never gain their own index row: the row always points at the latest.
   const diskGroups = new Map();
   if (fs.existsSync(specsDir)) {
-    const files = fs.readdirSync(specsDir).filter(f => f.endsWith('.md') && f !== 'index.specs.md');
+    // Specification filenames only (`NNNNN-<slug>.md`, incl. `-vNN`
+    // revisions): the constitution router and other root markdown are
+    // never on-disk specifications.
+    const files = fs.readdirSync(specsDir).filter(f => parseSpecFilename(f));
     for (const f of files) {
       const parsed = parseSpecFilename(f);
       const key = parsed ? specGroupKey(parsed) : `raw:${f}`;
@@ -69,9 +76,26 @@ function syncIndex(options = {}) {
     }
   }
   const groupLatest = (entry) => {
-    const group = findSpecGroupFiles(specsDir, entry.slug) || findSpecGroupFiles(specsDir, entry.prefix);
-    if (!group || group.files.length === 0) return null;
-    return group.files[group.files.length - 1];
+    const groupBySlug = findSpecGroupFiles(specsDir, entry.slug);
+    if (groupBySlug && groupBySlug.files.length > 0) {
+      return groupBySlug.files[groupBySlug.files.length - 1];
+    }
+    const parsed = parseSpecFilename(`${entry.slug || ''}.md`);
+    if (parsed) {
+      const groupByKey = findSpecGroupFiles(specsDir, specGroupKey(parsed));
+      if (groupByKey && groupByKey.files.length > 0) {
+        return groupByKey.files[groupByKey.files.length - 1];
+      }
+    }
+    if (entry.prefix) {
+      const matches = [...diskGroups.values()]
+        .filter((members) => members[0] && members[0].parsed && members[0].parsed.prefix === entry.prefix);
+      if (matches.length === 1) {
+        const latest = matches[0][matches[0].length - 1];
+        return { ...latest.parsed, filename: latest.file, fullPath: path.join(specsDir, latest.file) };
+      }
+    }
+    return null;
   };
 
   // 1. Reconcile existing tracked index entries
@@ -82,6 +106,10 @@ function syncIndex(options = {}) {
     if (entry.prefix) trackedSlugs.add(entry.prefix);
     const latest = groupLatest(entry);
     const diskInfo = latest ? { file: latest.filename, fullPath: latest.fullPath } : null;
+
+    // AC4: every registry row carries a priority; a legacy row without one
+    // reads as medium until the frontmatter is projected below.
+    entry.priority = normalizePriority(entry.priority);
 
     // Check disk existence (AC22)
     if (!diskInfo) {
@@ -123,6 +151,21 @@ function syncIndex(options = {}) {
         }
       } catch (e) {
         entry.validation = 'FAIL';
+      }
+
+      // AC4/AC14: project the frontmatter priority into the row. `high`
+      // specifications keep their value without any manual file edit.
+      const frontmatter = parseFrontmatter(fs.readFileSync(diskInfo.fullPath, 'utf8'));
+      const diskPriority = normalizePriority(frontmatter.priority);
+      if (entry.priority !== diskPriority) {
+        transitions.push({
+          slug: entry.slug,
+          field: 'priority',
+          from: entry.priority,
+          to: diskPriority,
+          reason: 'Projected specification frontmatter priority'
+        });
+        entry.priority = diskPriority;
       }
     }
 
@@ -173,8 +216,9 @@ function syncIndex(options = {}) {
     if (!tracked) {
       const latestPath = path.join(specsDir, latestMember.file);
       const content = fs.readFileSync(latestPath, 'utf8');
-      const prefixMatch = latestMember.file.match(/^(\d{5})-/);
-      const prefix = prefixMatch ? prefixMatch[1] : '';
+      const prefix = latestMember.parsed
+        ? latestMember.parsed.prefix
+        : ((latestMember.file.match(/^(\d{5,})-/) || [])[1] || '');
       const titleMatch = content.match(/^#+\s+(?:Specification\s*[-—]\s*)?(.+)$/m);
       const title = titleMatch ? titleMatch[1].trim() : latestSlug;
       const sourceMatch = content.match(/source:\s*([^\r\n]+)/);
@@ -195,6 +239,7 @@ function syncIndex(options = {}) {
         slug: latestSlug,
         title,
         status: 'pending',
+        priority: normalizePriority(parseFrontmatter(content).priority),
         source,
         specDate,
         validation,

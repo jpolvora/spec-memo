@@ -122,7 +122,7 @@ Out of this repo’s Phase 1. Listed so agents do not invent it early.
 - [x] Relocatable consumer hub data (`MEMORY`, `memory/*`, changelog) off `{sharedDir}`-fixed layout.
 - [x] `read-memory` / `update-memory` call spec-memo MCP (or CLI) instead of `Read`/`Write` in the product tree.
 - [x] Skill or git hook blocks new files under product `{plansDir}` / `{specsDir}` / hub memory once the project is bound.
-- [x] **`ws-memo` runtime skill** (this repo, [`.agents/skills/ws-memo/SKILL.md`](.agents/skills/ws-memo/SKILL.md)): routes all 11 MCP tools plus CLI extras. Install into consumers via `memo install-skills` / MCP `install_skills`. Consumer enable/setup remains workflow-skills `ws-spec-memo`.
+- [x] **`ws-memo` runtime skill** (this repo, [`skills/ws-memo/SKILL.md`](skills/ws-memo/SKILL.md)): routes all 11 MCP tools plus CLI extras. Install into consumers via `memo install-skills` / MCP `install_skills`. Consumer enable/setup remains SDW `.sdw/config.json` `memory.backends.wsMemo` via `sdw-memory`.
 - [x] **`ws-session-tracking` runtime skill** (this repo): session lifecycle, prompt ingestion, deliverable correlation, rule derivation, activity/timesheet reports.
 
 ---
@@ -200,6 +200,8 @@ Out of this repo’s Phase 1. Listed so agents do not invent it early.
 | Human README | `[x]` [`README.md`](README.md) |
 | Runtime (Phases 1–7 complete) | `[x]` |
 | Living feature wiki & published site (`docs/wiki/`, `ws-wiki` generator, CI drift gate) | `[x]` |
+| SDW development harness (18 `sdw-*` skills, `.sdw/config.json`, `.sdw/specs/` registry) | `[x]` |
+| Product skills canonical source under `skills/ws-memo`, `skills/ws-session-tracking` (redistributed via npm + `memo install-skills`) | `[x]` |
 
 
 

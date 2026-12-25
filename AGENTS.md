@@ -14,7 +14,7 @@ This document is the operating contract for coding agents working in and with **
 
 1. Explicit user instructions (current turn)
 2. This root `AGENTS.md` / [`GEMINI.md`](GEMINI.md) operating contract
-3. Design & architecture constraints ([`PRODUCT.PRD`](PRODUCT.PRD), [`FEATURES.md`](FEATURES.md), [`PLAN.md`](PLAN.md), [`.agents/specs/index.PRD`](.agents/specs/index.PRD), [`.agents/specs/*.spec.md`](.agents/specs/))
+3. Design & architecture constraints ([`PRODUCT.PRD`](PRODUCT.PRD), [`FEATURES.md`](FEATURES.md), [`PLAN.md`](PLAN.md), [`.sdw/specs/*.md`](.sdw/specs/) new specs of record; [`.agents/specs/index.PRD`](.agents/specs/index.PRD) and [`.agents/specs/*.spec.md`](.agents/specs/) are the pre-SDW archive)
 4. Autoload (Always-applied) skills (§ Autoload below)
 
 ---
@@ -28,7 +28,12 @@ Load exactly these **two** skills on every prompt, every session — they are th
 | `sdw-router` | `{skillsRoot}/sdw-router/SKILL.md` | Every prompt | Dispatch intent across SDW skills; pass unrecognized work through untouched |
 | `sdw-rules` | `{skillsRoot}/sdw-rules/SKILL.md` | Every prompt | Non-negotiable rules: plan before unsolicited change, explicit authorization, YAGNI, surgical scope, empirical verification |
 
-Every other SDW skill is progressive disclosure: it loads on demand through `sdw-router`, never at session start. Hybrid installs resolve the same ids under `{globalSkillsRoot}` when they are absent locally.
+Every other SDW skill is progressive disclosure: it loads on demand through `sdw-router`, never at session start. Hybrid installs resolve the same ids under `{globalSkillsRoot}` when they are absent locally. In this repo `{skillsRoot}` means `{projectRoot}/.agents/skills`.
+
+### Skill trees in this repo (ownership)
+
+- `skills/ws-memo/`, `skills/ws-session-tracking/` — **spec-memo-owned product skills**, canonical source redistributed to consumers (npm `files[]` + `memo install_skills`; consumer destinations unchanged at `<consumer>/.agents/skills/ws-*`). Edit here; the installer copies from here (`packagedSkillDir` in `src/skills-install.ts`).
+- `.agents/skills/sdw-*/` — installed SDW consumer skills (18). Do not hand-edit; reinstall/update with `npx skills add jpolvora/spec-driven-workflow ...` and re-run the SDW gates. `skills-lock.json` records the install.
 
 ---
 
@@ -73,7 +78,7 @@ Agents must detect whether host lifecycle hooks are installed and adapt their wo
 2. **Session Tracking & Handoffs:**
    - On startup: Read and address any active handoff baton passed from previous sessions. In Skill-Only mode, invoke `prompt` `action: 'session_start'`.
    - On completion: Always call `prompt` `action: 'session_end'` (or `memo session end`) with structured `deliverables` (PR URLs, commit SHAs) and tactical `handoff` for the next agent.
-3. **Review Product Docs:** Check [`PRODUCT.PRD`](PRODUCT.PRD), [`FEATURES.md`](FEATURES.md), [`PLAN.md`](PLAN.md), and [`.agents/specs/index.PRD`](.agents/specs/index.PRD) for active phase constraints and slice definitions.
+3. **Review Product Docs:** Check [`PRODUCT.PRD`](PRODUCT.PRD), [`FEATURES.md`](FEATURES.md), [`PLAN.md`](PLAN.md), [`.sdw/specs/index.specs.md`](.sdw/specs/index.specs.md) (new specs of record), and [`.agents/specs/index.PRD`](.agents/specs/index.PRD) (pre-SDW archive) for active phase constraints and slice definitions.
 4. **Respect Git Boundaries:** Never create in-repo `.agents/plans/`, `MEMORY.md`, `.state.md`, or session log dumps in the product repository.
 
 ---
@@ -383,7 +388,7 @@ This product's thesis is that **product git is not a memory store. Dogfood it.**
 |---|---|
 | Runtime source (`src/`), manifests (`package.json`), `tsconfig.json`, CI | In-repo agent plans (`.agents/plans/`), step-N copies |
 | `README.md`, `AGENTS.md`, `GEMINI.md`, `PRODUCT.PRD`, `FEATURES.md`, `PLAN.md` | In-repo `MEMORY.md`, `memory/*`, agent changelogs |
-| Specs of record under `.agents/specs/*.spec.md` and `.agents/specs/index.PRD` | Runtime session state (`.state.md`, `run.json`, `telemetry.jsonl`) |
+| Specs of record under `.sdw/specs/*.md` (+ `index.specs.md` registry); pre-SDW archive under `.agents/specs/*.spec.md` and `.agents/specs/index.PRD` | Runtime session state (`.state.md`, `run.json`, `telemetry.jsonl`); SDW run state under `.sdw/state/` (gitignored) |
 | Test suites (`src/*.test.ts`) | Sidecar vault contents (`~/.spec-memo/`, `$SPEC_MEMO_ROOT`) |
 
 **Refuse In-Repo Workflow Writes**: When executing tasks in this product repo or consumer repos, never write working memory records or temporary plans into the working tree. Use `memo upsert` or MCP tools instead.
@@ -399,8 +404,8 @@ This product's thesis is that **product git is not a memory store. Dogfood it.**
 | 1. Verify | Run tests and verifications (`npm test`; add `npm run build` / targeted suites if the slice touched them). Fix failures before any version bump. | Full suite green |
 | 2. Bump | **Required before PR.** Bump the product version in `package.json` (semver patch/minor/major per shipped scope). Keep lockfile / embedded version strings consistent if the repo mirrors them. | `package.json` `version` matches the release intent |
 | 3. README | Update [`README.md`](README.md) with the latest features just implemented (version badge/line, Command & Tool Reference, operator-facing deltas). Align with [`FEATURES.md`](FEATURES.md) — do not claim unfinished work. | README reflects this version’s shipped surface |
-| 4. Commit + push | Commit ship-scope changes (version, README, tracking docs, code). Push the working branch (`develop`). Product specs of record may need `SKIP_MEMO_HOOK=1` in this repo. | Branch pushed; no uncommitted ship-scope files |
-| 5. `sdw-ship-pr` | Load and run `sdw-ship-pr`: prepare board → create PR to the base branch (`master`). Steps 1–4 must already be ✅ — **never create a PR without a version bump on the branch.** | PR URL captured |
+| 4. Commit + push | Commit ship-scope changes (version, README, tracking docs, code). Push the feature branch (`feature/<slug>`). Product specs of record may need `SKIP_MEMO_HOOK=1` in this repo. | Branch pushed; no uncommitted ship-scope files |
+| 5. `sdw-ship-pr` | Load and run `sdw-ship-pr`: prepare board → create PR to the integration branch (`develop`, per `.sdw/config.json` `branching.integrationBranch`; `master` accepts only `develop` promotions). Steps 1–4 must already be ✅ — **never create a PR without a version bump on the branch.** | PR URL captured |
 | 6. Review convergence | After the PR exists, run `sdw-ship-pr --poll-pr` (add `--merge` when the user allows merging): wait for CI and agentic review, route findings to `sdw-fixer`, resolve threads only after pushing an explanatory fix comment, and merge only when checks are green and `activeThreads == 0` (unless the user said `no-merge`). | PR merged or explicitly left open per user |
 
 **Rules:** announce each checklist row as you complete it; never bump version on a red test run; never create a PR without completing steps 1–4 (version bump is mandatory for every ship); never push secrets; never delete the working branch after merge.

@@ -12,6 +12,14 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const sdwMemory = require('../../sdw-memory/scripts/sdw_memory.cjs');
 
+let emitMonitorErrorEvent = () => false;
+try {
+  const _errorEmitter = require('../../sdw-monitor/scripts/error_event_emitter.cjs');
+  if (_errorEmitter && typeof _errorEmitter.emitErrorEvent === 'function') {
+    emitMonitorErrorEvent = _errorEmitter.emitErrorEvent;
+  }
+} catch {}
+
 const SEVERITY_SCORE = { critical: 100, high: 75, medium: 50, low: 25 };
 const RULE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CORE_MODULES = new Set(['fs', 'path', 'os', 'child_process', 'util']);
@@ -124,15 +132,53 @@ function tokensForRule(rule) {
   return [rule];
 }
 
-function shouldSkipFile(relPath, stat) {
+function resolveSkillsRootForState(absRoot, cfg) {
+  const explicit = cfg && typeof cfg.skillsRoot === 'string' && cfg.skillsRoot.trim()
+    ? cfg.skillsRoot.trim().replace(/\{projectRoot\}/g, absRoot)
+    : null;
+  if (explicit) return path.isAbsolute(explicit) ? path.normalize(explicit) : path.resolve(absRoot, explicit);
+  try {
+    const sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
+    if (sdwConfig && typeof sdwConfig.loadConfig === 'function') {
+      const loaded = sdwConfig.loadConfig(absRoot);
+      if (loaded && typeof loaded.skillsRoot === 'string' && loaded.skillsRoot.trim()) {
+        return path.isAbsolute(loaded.skillsRoot) ? path.normalize(loaded.skillsRoot) : path.resolve(absRoot, loaded.skillsRoot);
+      }
+    }
+  } catch (e) {}
+  return path.join(absRoot, 'skills');
+}
+
+function resolveSkipPrefixes(root) {
+  const absRoot = path.resolve(root || process.cwd());
+  let stateRel = '.sdw/state';
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(absRoot, '.sdw', 'config.json'), 'utf8'));
+    if (cfg && typeof cfg.stateDir === 'string' && cfg.stateDir.trim()) {
+      const skillsRoot = resolveSkillsRootForState(absRoot, cfg);
+      const expanded = cfg.stateDir.trim()
+        .replace(/\{projectRoot\}/g, absRoot).replace(/\{skillsRoot\}/g, skillsRoot);
+      const abs = path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(absRoot, expanded);
+      const rel = norm(path.relative(absRoot, abs));
+      stateRel = rel && rel !== '..' && !rel.startsWith('../') ? rel : null;
+    }
+  } catch (e) {}
+  const prefixes = ['.sdw/sandbox'];
+  if (stateRel) prefixes.unshift(stateRel);
+  return prefixes;
+}
+
+function shouldSkipFile(relPath, stat, skipPrefixes) {
   if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return true;
   const parts = relPath.split('/');
   if (parts.some(p => SKIP_DIRS.has(p))) return true;
-  if (SKIP_PREFIXES.some(p => relPath === p || relPath.startsWith(p + '/'))) return true;
+  const prefixes = Array.isArray(skipPrefixes) ? skipPrefixes : SKIP_PREFIXES;
+  if (prefixes.some(p => relPath === p || relPath.startsWith(p + '/'))) return true;
   return false;
 }
 
 function grepSiblings(root, rule) {
+  const skipPrefixes = resolveSkipPrefixes(root);
   const tokens = tokensForRule(rule);
   const hits = [];
   let scanned = 0;
@@ -159,7 +205,7 @@ function grepSiblings(root, rule) {
         } catch (e) {
           continue;
         }
-        if (shouldSkipFile(rel, stat)) continue;
+        if (shouldSkipFile(rel, stat, skipPrefixes)) continue;
         scanned += 1;
         let content;
         try {
@@ -192,13 +238,18 @@ function humanizeRule(rule) {
 /* All product knowledge flows through the central sdw-memory wrapper
    (backends separated in skills/sdw-memory/scripts/backends/). This file
    never reads traps.md, MEMORY.md, or the memo vault directly. */
-function consultKnowledge(root, rule) {
+function consultKnowledge(root, rule, file) {
   const only = process.env.SDW_FIXER_NO_MEMO === '1' ? ['traps', 'files'] : undefined;
   const c = sdwMemory.consultMemory(root, rule, { limit: 5, ...(only ? { backends: only } : {}) });
+  const extra = sdwMemory.consultMemory(root, [file, rule].filter(Boolean).join(' '), { limit: 5, backends: ['constitution', 'history'] });
+  const constitution = (extra && extra.constitution) || { hints: [], skipped: true };
+  const history = (extra && extra.history) || { hints: [], skipped: true };
   return {
     mem: { hints: c.traps.hints.map(h => ({ slug: h.slug, title: h.title, action: h.action })), skipped: c.traps.skipped },
     files: { hints: c.files.hints.map(h => ({ source: h.file, snippet: h.snippet })), skipped: c.files.skipped },
-    memo: { hints: c.vault.hints, skipped: c.vault.skipped }
+    memo: { hints: c.vault.hints, skipped: c.vault.skipped },
+    constitution: { hints: constitution.hints || [], skipped: constitution.skipped !== false },
+    history: { hints: history.hints || [], skipped: history.skipped !== false }
   };
 }
 
@@ -340,18 +391,21 @@ function cmdRun(options) {
       skipped.push({ file, reason: `sibling sweep truncated at ${MAX_HITS} hits; remaining occurrences unverified` });
       amend(finding, 'fix', 'partial', 'sibling sweep truncated; remaining class occurrences unverified', `max-hits:${MAX_HITS}`);
     }
-    let cached = knowledgeCache.get(rule);
+    const cacheKey = `${rule}\0${file}`;
+    let cached = knowledgeCache.get(cacheKey);
     if (!cached) {
-      cached = consultKnowledge(root, rule);
-      knowledgeCache.set(rule, cached);
+      cached = consultKnowledge(root, rule, file);
+      knowledgeCache.set(cacheKey, cached);
     }
-    const { mem, files: memFiles, memo: specMemo } = cached;
-    console.log(`[sdw-fixer] Memory hints for ${rule}: traps=${mem.hints.length} files=${memFiles.hints.length} vault=${specMemo.hints.length}`);
+    const { mem, files: memFiles, memo: specMemo, constitution: constitutionKnowledge, history: historyKnowledge } = cached;
+    console.log(`[sdw-fixer] Memory hints for ${rule}: traps=${mem.hints.length} files=${memFiles.hints.length} vault=${specMemo.hints.length} constitution=${constitutionKnowledge.hints.length} history=${historyKnowledge.hints.length}`);
     const sourcesConsulted = [
       `code-grep:${hits.length} hits/${scanned} files`,
       mem.skipped ? 'memory-traps:consult-skipped' : `memory-traps:${mem.hints.length} hints`,
       memFiles.skipped ? 'memory-files:consult-skipped' : `memory-files:${memFiles.hints.length} hints`,
       specMemo.skipped ? 'spec-memo:consult-skipped' : `spec-memo:${specMemo.hints.length} hints`,
+      constitutionKnowledge.skipped ? 'constitution:consult-skipped' : `constitution:${constitutionKnowledge.hints.length} hints`,
+      historyKnowledge.skipped ? 'history:consult-skipped' : `history:${historyKnowledge.hints.length} hints`,
       'pr-context:consult-skipped'
     ];
     const outcome = (() => {
@@ -368,6 +422,7 @@ function cmdRun(options) {
       file, line: finding.line || null, rule,
       score, sourcesConsulted, siblingHits: hits,
       memoryHints: mem.hints, memoryFileHints: memFiles.hints, specMemoHints: specMemo.hints,
+      constitutionHints: constitutionKnowledge.hints, historyHints: historyKnowledge.hints,
       outcome: outcome.status
     };
     if (outcome.status === 'covered') {
@@ -538,13 +593,33 @@ Usage:
   }
   if (options.subcommand === 'run') {
     const r = cmdRun(options);
-    if (r.error) console.error(`[sdw-fixer] Error: ${r.error}`);
+    if (r.error) {
+      emitMonitorErrorEvent({
+        skill: 'sdw-fixer',
+        eventType: 'skill_anomaly',
+        severity: 'error',
+        category: 'skill_anomaly',
+        exitCode: r.exit,
+        message: String(r.error),
+        context: { source: 'cmdRun' }
+      }, { root: options.root || process.cwd() });
+      console.error(`[sdw-fixer] Error: ${r.error}`);
+    }
     process.exit(r.exit);
   }
   if (options.subcommand === 'doctor') {
     const r = cmdDoctor(options);
     process.exit(r.exit);
   }
+  emitMonitorErrorEvent({
+    skill: 'sdw-fixer',
+    eventType: 'skill_anomaly',
+    severity: 'error',
+    category: 'skill_anomaly',
+    exitCode: 1,
+    message: `Unknown subcommand "${options.subcommand}".`,
+    context: { source: 'cli_main' }
+  }, { root: options.root || process.cwd() });
   console.error(`[sdw-fixer] Unknown subcommand "${options.subcommand}". Use run or doctor.`);
   process.exit(1);
 }

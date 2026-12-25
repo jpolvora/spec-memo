@@ -18,7 +18,7 @@ if (!/^\d+\.\d+\.\d+/.test(version)) {
 const skills = ['ws-memo', 'ws-session-tracking'];
 let changed = 0;
 for (const skill of skills) {
-  const skillPath = path.join(root, '.agents', 'skills', skill, 'SKILL.md');
+  const skillPath = path.join(root, 'skills', skill, 'SKILL.md');
   if (!fs.existsSync(skillPath)) {
     console.error(`sync-skill-versions: missing ${skillPath}`);
     process.exit(1);

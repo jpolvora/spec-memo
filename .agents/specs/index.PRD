@@ -1,5 +1,7 @@
 # spec-memo — Specification Index
 
+> **Superseded workflow (2026-12-25):** the `ws-*` harness that produced the specs below is retired. This tree is the pre-SDW archive of record and stays in place unchanged; new specifications live in [`.sdw/specs/`](../../.sdw/specs/) with registry [`index.specs.md`](../../.sdw/specs/index.specs.md).
+
 ## 1. How to use
 
 - **Index (this file):** Roadmap and canonical spec inventory: phase feature map, next specs, inbox, done log, archive.
@@ -368,6 +370,7 @@ Evidence from the workflow-skills tree (2026-08-22): 48 specs, 57 plan directori
 | 2026-09-29 | us-85 | Upsert array frontmatter hardening + idempotent session_end + single-active sessionId inference | v0.37.8; npm test 926 pass |
 | 2026-10-11 | us-94 | `memo setup --host dsh` YAML insert patch mounting bundled `@deepseek-ai/dsh-mcp-client` (cwd binding, streamable-http `!!js` auth, dump-config verify, idempotent merge, named error codes) | v0.38.0; npm test 952 pass |
 | 2026-10-11 | us-94 | DSH install-time fixes: shell-spawned Windows shims, Electron-managed profile verification skip with warning, stdio `env` token layer (fixes hybrid 401) | v0.38.1; npm test 955 pass |
+| 2026-12-25 | sdw-migration | Dev harness migrated to SDW (18 `sdw-*` skills, adapted `.sdw/config.json`); `ws-memo`/`ws-session-tracking` relocated to `skills/` as redistribution source with patch bump; this index frozen as archive, new specs in `.sdw/specs/` | v0.38.2; spec `00002-migrate-spec-memo-development-harness-fr` |
 
 ## Archive
 

@@ -17,20 +17,24 @@ const EXPECTED_SKILLS = [
   'sdw-doctor',
   'sdw-fixer',
   'sdw-memory',
+  'sdw-monitor',
+  'sdw-project',
   'sdw-run',
   'sdw-retro',
   'sdw-router',
   'sdw-rules',
   'sdw-security-checks',
   'sdw-ship-pr',
-  'sdw-spec'
+  'sdw-spec',
+  'sdw-verify',
+  'sdw-yolo'
 ];
 
 const CORE_SKILLS = ['sdw-config', 'sdw-run', 'sdw-router', 'sdw-rules', 'sdw-spec'];
 
 const SKILL_LINE_LIMIT = 120;
 const RULES_LINE_LIMIT = 80;
-const REQUIRED_FRONTMATTER = ['name', 'description', 'version', 'invocation_names'];
+const REQUIRED_FRONTMATTER = ['name', 'description', 'invocation_names'];
 
 const INSTALL_REMEDIATION = [
   'npx skills add jpolvora/spec-driven-workflow -y',
@@ -53,6 +57,18 @@ function countWarnings(findings) {
   return findings.filter(f => f.level === 'warning').length;
 }
 
+function stripMatchingSurroundingQuotes(value) {
+  const trimmed = String(value == null ? '' : value).trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' || first === "'") && first === last) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 function parseFrontmatter(text) {
   const normalized = String(text || '').replace(/\r\n?/g, '\n');
   const match = normalized.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
@@ -68,7 +84,7 @@ function parseFrontmatter(text) {
     const item = raw.match(/^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/);
     if (!item) continue;
     const key = item[1];
-    const value = item[2].trim().replace(/^['"]|['"]$/g, '');
+    const value = stripMatchingSurroundingQuotes(item[2]);
     if (value === '') {
       values[key] = [];
       currentList = key;
@@ -222,7 +238,7 @@ function quickCheckGlobal(globalRoot, findings) {
       continue;
     }
     const fm = parseFrontmatter(content);
-    if (!fm || !fm.name || !fm.version) {
+    if (!fm || !fm.name) {
       findings.push(finding('warning', 'global-skill-frontmatter', skillName, `Global skill "${skillName}" has incomplete frontmatter`));
     }
   }
@@ -254,7 +270,7 @@ function checkWorkspace(root, findings) {
         validator = null;
       }
       if (validator && typeof validator.validateConfigSchema === 'function') {
-        const result = validator.validateConfigSchema(config);
+        const result = validator.validateConfigSchema(config, root);
         for (const error of result.errors || []) {
           findings.push(finding('error', 'workspace-config-schema', '.sdw/config.json', error));
         }
@@ -287,11 +303,102 @@ function checkWorkspace(root, findings) {
       findings.push(finding('error', 'spec-file-missing', row, `Registry row "${row}" has no specification file`));
     }
   }
+
+  let parseSpecFilename = null;
+  let specGroupKey = null;
+  try {
+    const specIndex = require('../../sdw-spec/scripts/spec_index.cjs');
+    if (typeof specIndex.parseSpecFilename === 'function') parseSpecFilename = specIndex.parseSpecFilename;
+    if (typeof specIndex.specGroupKey === 'function') specGroupKey = specIndex.specGroupKey;
+  } catch (e) {
+    parseSpecFilename = null;
+    specGroupKey = null;
+  }
+  if (!parseSpecFilename || !specGroupKey) {
+    findings.push(finding('warning', 'spec-group-parser-missing', '.sdw/specs', 'sdw-spec filename parser unavailable; exact-slug registration matching used'));
+    parseSpecFilename = null;
+    specGroupKey = null;
+  }
+
+  const registeredGroups = new Set();
+  const registeredPrefixes = new Set();
+  for (const row of registered) {
+    const parsed = parseSpecFilename ? parseSpecFilename(`${row}.md`) : null;
+    if (parsed) {
+      registeredGroups.add(specGroupKey(parsed));
+      registeredPrefixes.add(parsed.prefix);
+    }
+  }
   for (const file of specFiles) {
     const slug = file.replace(/\.md$/, '');
-    if (!registered.includes(slug)) {
-      findings.push(finding('warning', 'spec-unregistered', slug, `Specification "${slug}" is not registered in index.specs.md`));
+    if (parseSpecFilename) {
+      const parsed = parseSpecFilename(file);
+      if (!parsed) continue;
+      if (registered.includes(slug) || registeredGroups.has(specGroupKey(parsed)) || registeredPrefixes.has(parsed.prefix)) {
+        continue;
+      }
+    } else if (registered.includes(slug)) {
+      continue;
     }
+    findings.push(finding('warning', 'spec-unregistered', slug, `Specification "${slug}" is not registered in index.specs.md`));
+  }
+
+  const exemptionsPath = path.join(specsDir, 'legacy-exemptions.json');
+  const exemptionsRel = '.sdw/specs/legacy-exemptions.json';
+  const legacyExemptions = new Map();
+  let exemptionsValid = true;
+  if (fs.existsSync(exemptionsPath)) {
+    let parsedExemptions;
+    let exemptionsParseOk = false;
+    try {
+      parsedExemptions = JSON.parse(fs.readFileSync(exemptionsPath, 'utf8'));
+      exemptionsParseOk = true;
+    } catch (e) {
+      exemptionsValid = false;
+      findings.push(finding('error', 'spec-legacy-exemption-invalid', exemptionsRel, `Invalid legacy exemptions JSON: ${e.message}`));
+    }
+    if (exemptionsParseOk) {
+      if (!Array.isArray(parsedExemptions)) {
+        exemptionsValid = false;
+        findings.push(finding('error', 'spec-legacy-exemption-invalid', exemptionsRel, 'Legacy exemptions must be a JSON array of {slug, reason, approvedAt} entries'));
+      } else {
+        const specSlugs = new Set(specFiles.map(name => name.replace(/\.md$/, '')));
+        const seen = new Set();
+        for (const entry of parsedExemptions) {
+          const slug = entry && typeof entry.slug === 'string' ? entry.slug.trim() : '';
+          const reason = entry && typeof entry.reason === 'string' ? entry.reason.trim() : '';
+          const approvedAt = entry && typeof entry.approvedAt === 'string' ? entry.approvedAt.trim() : '';
+          if (!slug || !reason || !approvedAt) {
+            exemptionsValid = false;
+            findings.push(finding('error', 'spec-legacy-exemption-invalid', exemptionsRel, `Legacy exemption entry requires non-empty slug, reason, and approvedAt: ${JSON.stringify(entry)}`));
+            continue;
+          }
+          if (slug.endsWith('.md') || /[/\\*?[\]{}()|]/.test(slug)) {
+            exemptionsValid = false;
+            findings.push(finding('error', 'spec-legacy-exemption-invalid', exemptionsRel, `Legacy exemption slug "${slug}" must be an exact spec slug without ".md", slashes, or glob characters`));
+            continue;
+          }
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(approvedAt) || Number.isNaN(Date.parse(`${approvedAt}T00:00:00Z`))) {
+            exemptionsValid = false;
+            findings.push(finding('error', 'spec-legacy-exemption-invalid', exemptionsRel, `Legacy exemption slug "${slug}" has an invalid approvedAt date "${approvedAt}" (expected YYYY-MM-DD)`));
+            continue;
+          }
+          if (seen.has(slug)) {
+            exemptionsValid = false;
+            findings.push(finding('error', 'spec-legacy-exemption-invalid', exemptionsRel, `Duplicate legacy exemption slug "${slug}"`));
+            continue;
+          }
+          seen.add(slug);
+          if (!specSlugs.has(slug)) {
+            exemptionsValid = false;
+            findings.push(finding('error', 'spec-legacy-exemption-invalid', exemptionsRel, `Legacy exemption slug "${slug}" has no specification file`));
+            continue;
+          }
+          legacyExemptions.set(slug, { slug, reason, approvedAt });
+        }
+      }
+    }
+    if (!exemptionsValid) legacyExemptions.clear();
   }
 
   let validateFile = null;
@@ -304,16 +411,28 @@ function checkWorkspace(root, findings) {
     findings.push(finding('warning', 'spec-validator-missing', '.sdw/specs', 'sdw-spec is unavailable; specification validation skipped'));
     return;
   }
+  const exempted = [];
   for (const file of specFiles) {
+    if (parseSpecFilename && !parseSpecFilename(file)) continue;
+    const slug = file.replace(/\.md$/, '');
     try {
       const result = validateFile(path.join(specsDir, file), { mode: 'authoring' });
       if (!result.ok) {
-        const first = (result.errors && result.errors[0] && result.errors[0].message) || 'validation failed';
-        findings.push(finding('error', 'spec-invalid', file, `${file}: ${first}`));
+        const exemption = exemptionsValid ? legacyExemptions.get(slug) : null;
+        if (exemption) {
+          exempted.push(exemption);
+        } else {
+          const first = (result.errors && result.errors[0] && result.errors[0].message) || 'validation failed';
+          findings.push(finding('error', 'spec-invalid', file, `${file}: ${first}`));
+        }
       }
     } catch (e) {
       findings.push(finding('error', 'spec-unreadable', file, `${file}: ${e.message}`));
     }
+  }
+  if (exempted.length > 0) {
+    const dates = [...new Set(exempted.map(entry => entry.approvedAt))].sort().join(', ');
+    findings.push(finding('warning', 'spec-legacy-exempt', exemptionsRel, `${exempted.length} legacy specification(s) exempted by ${exemptionsRel} (approvedAt: ${dates})`));
   }
 }
 
@@ -527,11 +646,13 @@ function runSmokeTest(options = {}) {
       specsDir: '{projectRoot}/.sdw/specs',
       stateDir: '{projectRoot}/.sdw/state',
       sandboxDir: '{projectRoot}/.sdw/sandbox',
-      scoreMin: 8,
+      scoreMin: 9,
       scoring: { judgeCommand: 'node .sdw/smoke/judge.cjs' },
+      codeReview: { mode: 'cli' },
       implementation: {
         mode: 'command',
         command: 'node .sdw/smoke/impl.cjs',
+        segregateTests: false,
         timeoutMs: 60000,
         envAllowlist: ['PATH', 'HOME', 'USERPROFILE', 'TEMP', 'TMP', 'LANG', 'LC_ALL']
       },
@@ -561,27 +682,58 @@ source: local
 status: ready-to-implement
 specDate: 2026-10-21
 ---
-# Specification — Doctor Smoke
-## Description
-Minimal specification used by sdw-doctor to exercise the full sdw-run pipeline in a sandbox.
-### Design Intent
-Prove that the installed skills can plan, implement, score, deliver, review, and prepare a PR without external services.
-## Acceptance Criteria
+
+# Doctor Smoke
+
+Goal: Prove the installed skills can run the full sdw-run pipeline in a sandbox.
+Why: The doctor smoke test verifies planning, implementation, scoring, delivery, review, and PR preparation without external services.
+User-visible change: A passing smoke test reports that the pipeline completes every step.
+Scope: The sdw-doctor sandbox smoke pipeline.
+Out of scope: Real product behaviour; the smoke test only proves the pipeline runs.
+Human-owned decisions: The smoke fixture is generated automatically by sdw-doctor and is safe to delete.
+
+## Implementation Plan
+
+### Steps
+
+1. Run the smoke pipeline end to end.
+   Done when: \`node skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring <spec>\` passes.
+
+### Acceptance Criteria
 - AC1: The system shall complete the doctor sandbox smoke pipeline.
+
+### Invariants & Edge Cases
+
+- Producers: sdw-doctor generates the smoke fixture.
+- Consumers: the sandboxed sdw-run pipeline consumes it.
+- Ordering keys: the single specification and run state are read in one order.
+- Legacy data: the generated fixture is disposable and safe to delete.
+- Multi-attempt and failure-after-success sequences: a failed smoke run leaves no delivered state and can be retried.
+
+### Negative scenarios
+- A missing skill or invalid config makes the smoke test exit 1.
+
+### Validation commands
+- \`node skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring <spec>\`
+
 ## Notes
 Generated automatically by sdw-doctor test; safe to delete.
+
 ## Out of Scope
 | Feature | Reason |
 |---|---|
 | Real product behaviour | The smoke test only proves the pipeline runs. |
+
 ## Assumptions & Open Questions
 | Assumption | Chosen default | Rationale | Confirmed |
 |---|---|---|---|
 | Local git repository | Initialized by sdw-doctor | Sandbox mode clones committed HEAD. | Yes |
+
 ## Definition of Ready (DoR)
 | Readiness Item | Requirement | Verification Method |
 |---|---|---|
 | Spec valid | Authoring validation passes | validate_spec.cjs |
+
 ## Validation & Observation Notes
 ### Telemetry & Observable Signals
 - sdw-run exits 0 and the run state reaches completed.

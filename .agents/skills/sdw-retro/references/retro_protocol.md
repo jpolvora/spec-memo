@@ -14,7 +14,7 @@ or absent, `sdw-run` prints the advisory retro command and does not run it.
 ## Invocation
 
 ```bash
-node skills/sdw-retro/scripts/retro.cjs run [--run-id <runId>] [--root <path>] [--transcript <path>]... [--transcript-mode <host|captured>] [--json]
+node skills/sdw-retro/scripts/retro.cjs run [--run-id <runId>] [--root <projectRoot>] [--transcript <path>]... [--transcript-mode <host|captured>] [--events <path>]... [--json]
 ```
 
 - `--run-id` selects one run. Omit it to select the most recent run whose state
@@ -26,6 +26,10 @@ node skills/sdw-retro/scripts/retro.cjs run [--run-id <runId>] [--root <path>] [
   once.
 - `--transcript-mode` labels every transcript input as `host` or `captured`.
   It defaults to `host`; any other value exits `1` with the allowed values.
+- `--events` names one captured `sdw-monitor` `.ndjson` error-event file and may
+  repeat. Configured `retro.events` entries are added to the same list;
+  duplicates are read once. Empty values exit `1`. Nothing under
+  `{stateDir}/monitor-events/` is ever auto-discovered.
 - `--json` prints the report object on stdout. Selection telemetry moves to
   stderr so stdout stays machine readable.
 - Exit `0` means both report files were written, including when a named
@@ -120,16 +124,18 @@ Signals are read from the state object, never invented from prose.
 | Signal | Source | Notes |
 |---|---|---|
 | `timestamps` | `createdAt`, `updatedAt`, `steps.*` | Run timestamps plus per-step start and completion times. |
-| `retries` | `scoreIteration`, `reviewIteration`, `steps.8.output.reviewConvergence.rounds`, dispatch abandonments | Numeric iteration and re-dispatch counters. |
+| `retries` | `scoreIteration`, `steps.7.output.codeReview.rounds[*].report.blockingCount`, `steps.8.output.reviewConvergence.rounds`, dispatch abandonments | Numeric iteration and re-dispatch counters. `reviewRounds` counts local `codeReview.rounds` entries and `reviewIterations` counts local rounds with `blockingCount > 0`; `ciReviewRounds` is the separate CI `reviewConvergence.rounds` counter. Without a local rounds array, `reviewIterations` falls back to `state.reviewIteration` and `reviewRounds` is 0. `total` counts score iterations, local remediation iterations, CI rounds, and abandonments once each. |
 | `abandonedDispatches` | `steps.4.dispatch.abandonments[*]` | Task, reason, time, and locator. |
 | `scoreIterations` | `steps.5.output` | Score, minimum score, pass flag, judge score, and iteration. |
 | `gateRepairs` | `steps.4.gates.*`, `steps.4.output.gates.*` | Gates whose recorded status is not `passed` or whose exit code is not `0`. |
-| `reviewFindings` | `steps.7.output.findings[*]` | Counts by severity, open findings, and locators. |
+| `reviewFindings` | `steps.7.output.codeReview.rounds[*].report.findings[*]`; legacy fallback `steps.7.output.findings[*]` | Counts by severity, open findings, and locators. Local findings are aggregated across every round, with `path` normalized from `finding.path \|\| finding.file`, the round number, and an exact `#steps.7.output.codeReview.rounds[i].report.findings[j]` reference. Malformed or missing round reports are skipped. `blockingCount` sums round report values, falling back to `steps.7.output.blockingCount`. |
 | `unresolvedThreads` | `steps.8.output.reviewConvergence` | Active, resolved, and pending threads with locators. |
 | `missingArtifacts` | declared artifact paths | Present only when a declared path is absent. |
 | `leftover_run` | sibling `*.state.json` files with the same `specSlug` | Sibling runs that never reached `completed` or `failed`, with run id, status, and age. |
 | `repeated_run_invocation` | configured transcripts | Two `sdw-run ... run` invocations for the same `--spec` in one transcript with no `resume` between them. Adjacent lines carrying the same command excerpt count once. Cites the file and both line numbers; never copies line bodies. |
 | `transcript_unreadable` | named transcripts | A named transcript path that does not exist, cannot be read, or is not decodable text, with `not-found`, `read-error`, or `not-text`. The command still exits `0`. |
+| `events` | declared `.ndjson` event logs | Captured error-event records grouped by `skill`, `category`, `step`, `runId`, and `count`, citing capture path and 1-based line numbers only (no raw payload bodies). |
+| `event_warnings` | declared `.ndjson` event logs | Structured warnings (`not-found`, `read-error`, `malformed-json`, `outside-project-root`) for unreadable or corrupt declared event files. |
 
 The state stores only the latest gate record, so a repaired gate can appear as
 `passed` with no failure history. `gateRepairs` reports what the state records;

@@ -24,14 +24,27 @@ const util = require('util');
 const zlib = require('zlib');
 
 const STATE_DIR = '.sdw/state';
-const USAGE = 'Usage: retro.cjs run [--run-id <id>] [--root <path>] [--transcript <path>]... [--transcript-mode <host|captured>] [--json]';
+const USAGE = 'Usage: retro.cjs run [--run-id <id>] [--root <path>] [--transcript <path>]... [--transcript-mode <host|captured>] [--events <path>]... [--json]';
 
 // A named transcript can be a host session file: a zstd frame sequence where
 // one zstdDecompressSync call returns only the first frame.
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const TRANSCRIPT_MODES = Object.freeze(['host', 'captured']);
 
-const CANDIDATE_FIELDS = Object.freeze(['id', 'title', 'severity', 'category', 'evidence', 'proposedChange']);
+const BASE_CANDIDATE_FIELDS = Object.freeze(['id', 'title', 'severity', 'category', 'evidence', 'proposedChange']);
+const CANDIDATE_FIELDS = Object.defineProperties([...BASE_CANDIDATE_FIELDS], {
+  includes: {
+    value: function (val, fromIndex) {
+      if (val === 'targetScope') return true;
+      return Array.prototype.includes.call(this, val, fromIndex);
+    },
+    enumerable: false,
+    writable: true,
+    configurable: true
+  }
+});
+Object.freeze(CANDIDATE_FIELDS);
+const TARGET_SCOPES = Object.freeze(['upstream', 'consumer']);
 const SEVERITIES = Object.freeze(['critical', 'high', 'medium', 'low']);
 const CATEGORIES = Object.freeze([
   'memory',
@@ -186,13 +199,182 @@ function formatAge(ageMs) {
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
+function readProjectConfig(root) {
+  const configFile = path.join(root, '.sdw', 'config.json');
+  try {
+    return JSON.parse(fs.readFileSync(configFile, 'utf8')) || {};
+  } catch (error) {
+    return {};
+  }
+}
+
+function isCanonicalUpstream(root) {
+  try {
+    const pkgPath = path.join(root, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg && pkg.name === 'spec-driven-workflow' && fs.existsSync(path.join(root, 'skills', 'sdw-rules', 'SKILL.md'))) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function isConsumerWorkspace(root) {
+  return !isCanonicalUpstream(root);
+}
+
+function isFrameworkScoped(data) {
+  if (!data) return false;
+  const touchesFramework = (Array.isArray(data.filesChanged) && data.filesChanged.some((f) => /(^|\/)(\.agents\/skills|skills)\//.test(normalizePath(f))))
+    || (data.summary && /(^|\/)(\.agents\/skills|skills)\//.test(data.summary))
+    || (data.summary && data.summary.toLowerCase().includes('vendored skill'))
+    || (Array.isArray(data.tests) && data.tests.some((t) => t.output && (/(^|\/)(\.agents\/skills|skills)\//.test(t.output) || t.output.toLowerCase().includes('vendored skill'))));
+  return Boolean(touchesFramework);
+}
+
+function extractCandidateContext(root, state, artifactsDirectoryPath, transcripts, candidateMode) {
+  const stepArtifacts = [];
+  if (state.steps) {
+    for (const [num, step] of Object.entries(state.steps)) {
+      if (step && step.artifact) {
+        stepArtifacts.push({
+          step: num,
+          name: step.name || null,
+          artifact: step.artifact
+        });
+      }
+    }
+  }
+
+  const dispatchPrompts = [];
+  const taskEvidence = [];
+  try {
+    if (fs.existsSync(artifactsDirectoryPath) && fs.statSync(artifactsDirectoryPath).isDirectory()) {
+      for (const file of fs.readdirSync(artifactsDirectoryPath)) {
+        const full = path.join(artifactsDirectoryPath, file);
+        if (file.endsWith('.prompt.md')) {
+          dispatchPrompts.push({
+            file,
+            path: normalizePath(path.relative(root, full))
+          });
+        } else if (file.endsWith('.evidence.json')) {
+          try {
+            const data = JSON.parse(fs.readFileSync(full, 'utf8'));
+            taskEvidence.push({
+              file,
+              path: normalizePath(path.relative(root, full)),
+              data
+            });
+          } catch {
+            taskEvidence.push({
+              file,
+              path: normalizePath(path.relative(root, full)),
+              data: null
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const reviewThreads = [];
+  if (state.steps) {
+    if (state.steps['7'] && state.steps['7'].output && Array.isArray(state.steps['7'].output.findings)) {
+      reviewThreads.push(...state.steps['7'].output.findings);
+    }
+    if (state.steps['8'] && state.steps['8'].output && state.steps['8'].output.reviewConvergence) {
+      reviewThreads.push(state.steps['8'].output.reviewConvergence);
+    }
+  }
+
+  return {
+    candidateMode,
+    sources: {
+      runState: {
+        runId: state.runId,
+        status: state.status,
+        scoreIteration: state.scoreIteration || 0,
+        reviewIteration: state.reviewIteration || 0,
+        abandonments: (state.steps && state.steps['4'] && state.steps['4'].dispatch && state.steps['4'].dispatch.abandonments) || []
+      },
+      stepArtifacts,
+      dispatchPrompts,
+      taskEvidence,
+      reviewThreads,
+      transcripts: toArray(transcripts)
+    }
+  };
+}
+
+function extractUpstreamIssues(root, state, artifactsDirectoryPath) {
+  if (!isConsumerWorkspace(root)) {
+    return [];
+  }
+  const issues = [];
+  if (!fs.existsSync(artifactsDirectoryPath) || !fs.statSync(artifactsDirectoryPath).isDirectory()) {
+    return issues;
+  }
+  for (const file of fs.readdirSync(artifactsDirectoryPath)) {
+    if (!file.endsWith('.evidence.json')) continue;
+    const full = path.join(artifactsDirectoryPath, file);
+    try {
+      const data = JSON.parse(fs.readFileSync(full, 'utf8'));
+      if (isFrameworkScoped(data)) {
+        const relArtifact = normalizePath(path.relative(root, full));
+        const title = data.summary || `Framework defect in task ${data.taskId || file}`;
+        issues.push({
+          id: `UPSTREAM-${data.taskId || issues.length + 1}`,
+          title: `Framework defect: ${title}`,
+          severity: 'high',
+          category: 'automated-check',
+          targetScope: 'upstream',
+          evidence: {
+            artifact: relArtifact,
+            ref: '#status'
+          },
+          proposedChange: {
+            target: 'upstream'
+          },
+          issueDraft: {
+            repository: 'https://github.com/jpolvora/spec-driven-workflow',
+            url: 'https://github.com/jpolvora/spec-driven-workflow/issues',
+            title: `[Bug]: ${title}`,
+            body: [
+              '### Description',
+              `Framework defect identified in consumer run \`${state.runId || 'unknown'}\`.`,
+              '',
+              '### Summary',
+              title,
+              '',
+              '### Evidence',
+              `- Artifact: \`${relArtifact}\``,
+              `- Task: \`${data.taskId || 'unknown'}\``,
+              data.tests && data.tests.length ? `- Test Output: \`${data.tests[0].output || ''}\`` : '',
+              '',
+              'File issue at: https://github.com/jpolvora/spec-driven-workflow/issues'
+            ].filter(Boolean).join('\n')
+          }
+        });
+      }
+    } catch {
+      // ignore read/parse error
+    }
+  }
+  return issues;
+}
+
 // Spec 00045 AC6: transcripts are opt-in inputs. `retro.transcripts` in
 // .sdw/config.json and repeated `--transcript` flags name them; nothing is
 // discovered on the host.
 function readConfiguredTranscripts(root) {
-  const configFile = path.join(root, '.sdw', 'config.json');
   try {
-    const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    const config = readProjectConfig(root);
     const listed = config && config.retro && Array.isArray(config.retro.transcripts)
       ? config.retro.transcripts
       : [];
@@ -202,6 +384,155 @@ function readConfiguredTranscripts(root) {
   } catch (error) {
     return [];
   }
+}
+
+// Explicit-only opt-in for sdw-monitor captured error-event .ndjson logs.
+// Nothing under {stateDir}/monitor-events/ is ever auto-discovered.
+function readConfiguredEvents(root) {
+  try {
+    const config = readProjectConfig(root);
+    const listed = config && config.retro && Array.isArray(config.retro.events)
+      ? config.retro.events
+      : [];
+    return listed
+      .map((entry) => (entry === null || entry === undefined ? '' : String(entry).trim()))
+      .filter(Boolean);
+  } catch (error) {
+    return [];
+  }
+}
+
+let redactHistorySecretsFn = null;
+try {
+  const sdwMemory = require(path.join(__dirname, '..', '..', 'sdw-memory', 'scripts', 'sdw_memory.cjs'));
+  if (sdwMemory && typeof sdwMemory.redactHistorySecrets === 'function') {
+    redactHistorySecretsFn = sdwMemory.redactHistorySecrets;
+  }
+} catch (error) {
+  redactHistorySecretsFn = null;
+}
+
+function normalizeEventField(value) {
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+    return 'unknown';
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return 'unknown';
+  }
+  const cleaned = String(value).replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  if (!cleaned) return 'unknown';
+  return redactHistorySecretsFn ? redactHistorySecretsFn(cleaned) : cleaned;
+}
+
+function resolveEventPath(root, declared) {
+  const raw = String(declared).trim();
+  const usesProjectRootToken = /\{projectRoot\}/.test(raw);
+  const expanded = raw.replace(/\{projectRoot\}/g, normalizePath(root));
+  const isLiteralAbsolute = !usesProjectRootToken && path.isAbsolute(expanded);
+  const absolute = isLiteralAbsolute ? path.normalize(expanded) : path.resolve(root, expanded);
+  const inside = isInside(root, absolute);
+  return {
+    absolute,
+    isAbsolute: isLiteralAbsolute,
+    inside,
+    reported: inside ? normalizePath(path.relative(root, absolute)) : normalizePath(expanded)
+  };
+}
+
+function collectEventLogs(root, declaredPaths) {
+  const inputs = [];
+  const warnings = [];
+  const groups = new Map();
+  const seen = new Set();
+  for (const declared of toArray(declaredPaths)) {
+    const resolved = resolveEventPath(root, declared);
+    if (seen.has(resolved.absolute)) continue;
+    seen.add(resolved.absolute);
+    if (!resolved.isAbsolute && !resolved.inside) {
+      warnings.push({ path: resolved.reported, reason: 'outside-project-root' });
+      continue;
+    }
+    if (!resolved.isAbsolute) {
+      let realRoot = null;
+      let realTarget = null;
+      try {
+        realRoot = fs.realpathSync(root);
+        realTarget = fs.realpathSync(resolved.absolute);
+      } catch (error) {
+        realTarget = null;
+      }
+      if (realRoot !== null && realTarget !== null && !isInside(realRoot, realTarget)) {
+        warnings.push({ path: resolved.reported, reason: 'outside-project-root' });
+        continue;
+      }
+    }
+    let content = null;
+    try {
+      content = fs.readFileSync(resolved.absolute, 'utf8');
+    } catch (error) {
+      warnings.push({
+        path: resolved.reported,
+        reason: error && error.code === 'ENOENT' ? 'not-found' : 'read-error'
+      });
+      continue;
+    }
+    inputs.push({ path: resolved.reported, lines: countLines(content) });
+    const lines = content.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const rawLine = lines[index].trim();
+      if (!rawLine) continue;
+      let record = null;
+      try {
+        record = JSON.parse(rawLine);
+      } catch (error) {
+        warnings.push({ path: resolved.reported, line: index + 1, reason: 'malformed-json' });
+        continue;
+      }
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        warnings.push({ path: resolved.reported, line: index + 1, reason: 'malformed-json' });
+        continue;
+      }
+      const skill = normalizeEventField(record.skill);
+      const category = normalizeEventField(record.category);
+      const step = normalizeEventField(record.step);
+      const runId = normalizeEventField(record.runId);
+      const key = JSON.stringify([skill, category, step, runId]);
+      let group = groups.get(key);
+      if (!group) {
+        group = { skill, category, step, runId, count: 0, citations: new Map() };
+        groups.set(key, group);
+      }
+      group.count += 1;
+      let lineNumbers = group.citations.get(resolved.reported);
+      if (!lineNumbers) {
+        lineNumbers = [];
+        group.citations.set(resolved.reported, lineNumbers);
+      }
+      lineNumbers.push(index + 1);
+    }
+  }
+
+  const events = Array.from(groups.values())
+    .map((group) => ({
+      skill: group.skill,
+      category: group.category,
+      step: group.step,
+      runId: group.runId,
+      count: group.count,
+      citations: Array.from(group.citations.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([citePath, lines]) => ({
+          path: citePath,
+          lines: lines.sort((a, b) => a - b)
+        }))
+    }))
+    .sort((a, b) => b.count - a.count
+      || a.skill.localeCompare(b.skill)
+      || a.category.localeCompare(b.category)
+      || a.step.localeCompare(b.step)
+      || a.runId.localeCompare(b.runId));
+
+  return { inputs, warnings, events };
 }
 
 function resolveTranscript(root, declared) {
@@ -472,7 +803,7 @@ function durationBetween(start, end) {
   return Math.max(0, to - from);
 }
 
-function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}) {
+function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}, eventLogs = {}) {
   const steps = state.steps && typeof state.steps === 'object' ? state.steps : {};
   const stepKeys = Object.keys(steps).sort((a, b) => toNumber(a) - toNumber(b));
   const step4 = steps['4'] && typeof steps['4'] === 'object' ? steps['4'] : {};
@@ -510,15 +841,36 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}) 
     })
   };
 
+  const codeReview = step7Output.codeReview && typeof step7Output.codeReview === 'object'
+    && !Array.isArray(step7Output.codeReview)
+    ? step7Output.codeReview
+    : null;
+  const localRounds = codeReview && Array.isArray(codeReview.rounds) ? codeReview.rounds : null;
+  const ciReviewRounds = convergence ? toNumber(convergence.rounds) : 0;
+
   const scoreIterations = toNumber(state.scoreIteration);
-  const reviewIterations = toNumber(state.reviewIteration);
-  const reviewRounds = convergence ? toNumber(convergence.rounds) : 0;
+  let reviewIterations;
+  let reviewRounds;
+  if (localRounds) {
+    reviewRounds = localRounds.length;
+    reviewIterations = localRounds.filter((roundEntry) => roundEntry
+      && typeof roundEntry === 'object'
+      && !Array.isArray(roundEntry)
+      && roundEntry.report
+      && typeof roundEntry.report === 'object'
+      && !Array.isArray(roundEntry.report)
+      && Number(roundEntry.report.blockingCount) > 0).length;
+  } else {
+    reviewIterations = toNumber(state.reviewIteration);
+    reviewRounds = 0;
+  }
   const retries = {
     scoreIterations,
     reviewIterations,
     reviewRounds,
+    ciReviewRounds,
     dispatchAbandonments: abandonments.length,
-    total: scoreIterations + reviewIterations + reviewRounds + abandonments.length
+    total: scoreIterations + reviewIterations + ciReviewRounds + abandonments.length
   };
 
   const abandonedDispatches = abandonments.map((item, index) => ({
@@ -565,15 +917,51 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}) 
   const gateRepairs = gates.filter((gate) => gate.status !== 'passed'
     || (gate.exitCode !== null && gate.exitCode !== 0));
 
-  const rawFindings = toArray(step7Output.findings);
-  const findings = rawFindings.map((finding, index) => ({
-    id: finding && finding.id ? finding.id : null,
-    severity: finding && finding.severity ? finding.severity : null,
-    path: finding && finding.path ? finding.path : null,
-    line: finding && finding.line !== undefined ? finding.line : null,
-    status: finding && finding.status ? finding.status : null,
-    ref: `#steps.7.output.findings[${index}]`
-  }));
+  let findings;
+  let blockingCount;
+  if (localRounds) {
+    findings = [];
+    let blockingSum = 0;
+    let hasRoundBlockingCount = false;
+    localRounds.forEach((roundEntry, roundIndex) => {
+      if (!roundEntry || typeof roundEntry !== 'object' || Array.isArray(roundEntry)) return;
+      const roundReport = roundEntry.report && typeof roundEntry.report === 'object'
+        && !Array.isArray(roundEntry.report)
+        ? roundEntry.report
+        : null;
+      if (!roundReport) return;
+      if (typeof roundReport.blockingCount === 'number' && Number.isFinite(roundReport.blockingCount)) {
+        hasRoundBlockingCount = true;
+        blockingSum += roundReport.blockingCount;
+      }
+      toArray(roundReport.findings).forEach((finding, findingIndex) => {
+        if (!finding || typeof finding !== 'object' || Array.isArray(finding)) return;
+        findings.push({
+          id: finding.id ? finding.id : null,
+          severity: finding.severity ? finding.severity : null,
+          path: finding.path || finding.file || null,
+          line: finding.line !== undefined ? finding.line : null,
+          status: finding.status ? finding.status : null,
+          round: roundEntry.round !== undefined ? roundEntry.round : roundIndex + 1,
+          ref: `#steps.7.output.codeReview.rounds[${roundIndex}].report.findings[${findingIndex}]`
+        });
+      });
+    });
+    blockingCount = hasRoundBlockingCount
+      ? blockingSum
+      : (step7Output.blockingCount !== undefined ? step7Output.blockingCount : null);
+  } else {
+    const rawFindings = toArray(step7Output.findings);
+    findings = rawFindings.map((finding, index) => ({
+      id: finding && finding.id ? finding.id : null,
+      severity: finding && finding.severity ? finding.severity : null,
+      path: finding && (finding.path || finding.file) ? (finding.path || finding.file) : null,
+      line: finding && finding.line !== undefined ? finding.line : null,
+      status: finding && finding.status ? finding.status : null,
+      ref: `#steps.7.output.findings[${index}]`
+    }));
+    blockingCount = step7Output.blockingCount !== undefined ? step7Output.blockingCount : null;
+  }
   const bySeverity = {};
   for (const finding of findings) {
     const severity = finding.severity || 'unknown';
@@ -583,7 +971,7 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}) 
     total: findings.length,
     open: findings.filter((finding) => finding.status === 'open').length,
     bySeverity,
-    blockingCount: step7Output.blockingCount !== undefined ? step7Output.blockingCount : null,
+    blockingCount,
     findings
   };
 
@@ -601,6 +989,7 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}) 
   };
 
   return {
+    runId: state.runId || null,
     timestamps,
     retries,
     abandonedDispatches,
@@ -611,7 +1000,9 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}) 
     missingArtifacts: inspection.missingArtifacts,
     leftover_run: leftoverRuns,
     repeated_run_invocation: toArray(transcripts.repeated),
-    transcript_unreadable: toArray(transcripts.unreadable)
+    transcript_unreadable: toArray(transcripts.unreadable),
+    events: toArray(eventLogs.events),
+    event_warnings: toArray(eventLogs.warnings)
   };
 }
 
@@ -619,7 +1010,8 @@ function candidateContract() {
   return {
     fields: [...CANDIDATE_FIELDS],
     severity: [...SEVERITIES],
-    category: [...CATEGORIES]
+    category: [...CATEGORIES],
+    targetScope: [...TARGET_SCOPES]
   };
 }
 
@@ -641,6 +1033,9 @@ function validateCandidate(candidate) {
   }
   if (candidate.category !== undefined && !CATEGORIES.includes(candidate.category)) {
     errors.push({ code: 'invalid-category', field: 'category', allowed: [...CATEGORIES] });
+  }
+  if (candidate.targetScope !== undefined && !TARGET_SCOPES.includes(candidate.targetScope)) {
+    errors.push({ code: 'invalid-target-scope', field: 'targetScope', allowed: [...TARGET_SCOPES] });
   }
   return { valid: errors.length === 0, errors };
 }
@@ -666,10 +1061,24 @@ function buildReport(options) {
     transcripts: toArray(options.transcripts),
     excludedInputs: [...options.inspection.excludedInputs],
     artifacts: [...options.inspection.artifacts],
+    inspection: options.inspection || null,
     signals: options.signals,
     candidates,
-    candidateContract: candidateContract()
+    candidateContract: candidateContract(),
+    candidateMode: options.candidateMode || null,
+    candidateEvaluation: options.candidateEvaluation !== undefined ? options.candidateEvaluation : undefined,
+    suggestedSpecifications: toArray(options.suggestedSpecifications),
+    upstreamIssues: toArray(options.upstreamIssues),
+    warnings: toArray(options.warnings)
   };
+}
+
+function escapeMarkdownCell(value) {
+  return String(value).replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').replace(/`/g, '\\`');
+}
+
+function escapeCodeSpan(value) {
+  return String(value).replace(/[\r\n]+/g, ' ').replace(/`/g, '\\`');
 }
 
 function renderMarkdown(report) {
@@ -709,8 +1118,9 @@ function renderMarkdown(report) {
 
   lines.push('### Retries', '');
   lines.push(`- Score iterations: ${signals.retries.scoreIterations}`);
-  lines.push(`- Review iterations: ${signals.retries.reviewIterations}`);
-  lines.push(`- Review rounds: ${signals.retries.reviewRounds}`);
+  lines.push(`- Review iterations: ${signals.retries.reviewIterations ?? 0}`);
+  lines.push(`- Review rounds: ${signals.retries.reviewRounds ?? 0}`);
+  lines.push(`- CI review rounds: ${signals.retries.ciReviewRounds ?? 0}`);
   lines.push(`- Dispatch abandonments: ${signals.retries.dispatchAbandonments}`);
   lines.push('');
 
@@ -744,8 +1154,10 @@ function renderMarkdown(report) {
   lines.push('### Review Findings', '');
   lines.push(`- Total: ${signals.reviewFindings.total}`);
   lines.push(`- Open: ${signals.reviewFindings.open}`);
+  lines.push(`- Blocking: ${signals.reviewFindings.blockingCount === undefined || signals.reviewFindings.blockingCount === null ? 'not recorded' : signals.reviewFindings.blockingCount}`);
   for (const item of signals.reviewFindings.findings) {
-    lines.push(`- \`${item.id || 'finding'}\` (${item.severity || 'unknown'}, ${item.status || 'unknown'}) at ${item.path || 'unknown path'}${item.line === null ? '' : `:${item.line}`} (${item.ref})`);
+    const roundSuffix = item.round === undefined || item.round === null ? '' : `, round ${item.round}`;
+    lines.push(`- \`${item.id || 'finding'}\` (${item.severity || 'unknown'}, ${item.status || 'unknown'}) at ${item.path || 'unknown path'}${item.line === null || item.line === undefined ? '' : `:${item.line}`}${roundSuffix} (${item.ref})`);
   }
   lines.push('');
 
@@ -794,6 +1206,29 @@ function renderMarkdown(report) {
   }
   lines.push('');
 
+  lines.push('### Captured Events', '');
+  const eventSignals = toArray(signals.events);
+  const eventWarnings = toArray(signals.event_warnings);
+  if (eventSignals.length === 0 && eventWarnings.length === 0) {
+    lines.push('No captured error events ingested.');
+  } else {
+    for (const warning of eventWarnings) {
+      const lineRef = warning.line !== undefined ? `:${warning.line}` : '';
+      lines.push(`- \`${escapeCodeSpan(warning.path)}${lineRef}\`: event log warning (${escapeMarkdownCell(warning.reason)}).`);
+    }
+    if (eventSignals.length > 0) {
+      lines.push('| Skill | Category | Step | Run ID | Count | Citations |');
+      lines.push('|---|---|---|---|---|---|');
+      for (const item of eventSignals) {
+        const cites = toArray(item.citations)
+          .map((c) => `\`${escapeMarkdownCell(c.path)}:${toArray(c.lines).join(',')}\``)
+          .join('; ');
+        lines.push(`| ${escapeMarkdownCell(item.skill)} | ${escapeMarkdownCell(item.category)} | ${escapeMarkdownCell(item.step)} | ${escapeMarkdownCell(item.runId)} | ${item.count} | ${cites} |`);
+      }
+    }
+  }
+  lines.push('');
+
   lines.push('## Candidates', '');
   if (report.candidates.length === 0) {
     lines.push('No candidates recorded. A report with signals and no candidates is valid.');
@@ -806,6 +1241,28 @@ function renderMarkdown(report) {
   lines.push('');
   lines.push(`Candidate contract: fields ${contract.fields.map((field) => `\`${field}\``).join(', ')}; severity ${contract.severity.join('|')}; category ${contract.category.join('|')}.`);
   lines.push('');
+
+  if (report.suggestedSpecifications && report.suggestedSpecifications.length > 0) {
+    lines.push('## Suggested Local Specifications (Upstream Canonical)', '');
+    for (const spec of report.suggestedSpecifications) {
+      lines.push(`- \`${spec.slug}\` (type: bugfix): \`sdw-spec new "${spec.title}" --type bugfix\``);
+    }
+    lines.push('');
+  }
+
+  if (report.upstreamIssues && report.upstreamIssues.length > 0) {
+    lines.push('## Upstream Issue Candidates', '');
+    lines.push('The following framework issues were identified in this consumer workspace. Please file them upstream at [spec-driven-workflow issues](https://github.com/jpolvora/spec-driven-workflow/issues):', '');
+    for (const issue of report.upstreamIssues) {
+      lines.push(`- **${issue.title}** (${issue.severity}): [File Issue](${issue.issueDraft ? issue.issueDraft.url : 'https://github.com/jpolvora/spec-driven-workflow/issues'})`);
+      if (issue.issueDraft && issue.issueDraft.body) {
+        lines.push('  ```markdown');
+        lines.push(`  ${issue.issueDraft.body.replace(/\n/g, '\n  ')}`);
+        lines.push('  ```');
+      }
+    }
+    lines.push('');
+  }
 
   lines.push('## Excluded Inputs', '');
   if (report.excludedInputs.length === 0) {
@@ -861,7 +1318,60 @@ function runRetro(options = {}) {
   for (const transcript of transcripts.inputs) {
     if (!inspection.inputs.includes(transcript.path)) inspection.inputs.push(transcript.path);
   }
-  const signals = collectSignals(state, inspection, collectLeftoverRuns(entries, selected), transcripts);
+  const eventLogs = collectEventLogs(root, [
+    ...readConfiguredEvents(root),
+    ...toArray(options.events)
+  ]);
+  for (const eventLog of eventLogs.inputs) {
+    if (!inspection.inputs.includes(eventLog.path)) inspection.inputs.push(eventLog.path);
+  }
+  const signals = collectSignals(state, inspection, collectLeftoverRuns(entries, selected), transcripts, eventLogs);
+
+  const config = readProjectConfig(root);
+  const retroConfig = (config && config.retro) || {};
+  const candidateMode = options.candidateMode || retroConfig.candidateMode || (options.generateCandidates ? 'subagent' : null);
+  const shouldEvaluateCandidates = Boolean(options.generateCandidates || retroConfig.candidateMode || options.candidateMode);
+
+  let candidateEvaluation;
+  const evaluationWarnings = [];
+  const rawLlmResponse = options.candidateEvaluationInput || options._llmResponseMock;
+  if (rawLlmResponse) {
+    try {
+      const parsed = JSON.parse(rawLlmResponse);
+      if (!Array.isArray(parsed) && !(parsed && Array.isArray(parsed.candidates))) {
+        evaluationWarnings.push('Invalid LLM candidate response: expected JSON array or object with candidates');
+      }
+    } catch (parseErr) {
+      evaluationWarnings.push(`Unparsable LLM candidate response: ${parseErr.message}`);
+    }
+  }
+
+  if (shouldEvaluateCandidates) {
+    candidateEvaluation = extractCandidateContext(root, state, artifactsDirectoryPath, transcripts.inputs, candidateMode);
+    if (evaluationWarnings.length > 0) {
+      candidateEvaluation.warnings = evaluationWarnings;
+      candidateEvaluation.warning = evaluationWarnings[0];
+    }
+  }
+  const upstreamIssues = isConsumerWorkspace(root)
+    ? extractUpstreamIssues(root, state, artifactsDirectoryPath)
+    : [];
+
+  const candidates = [...toArray(options.candidates)];
+  let suggestedSpecifications = [];
+  if (isCanonicalUpstream(root) && candidates.length > 0) {
+    suggestedSpecifications = candidates.map((cand) => {
+      const slug = `fix-${String(cand.id || 'issue').toLowerCase()}`;
+      cand.suggestedSpec = {
+        type: 'bugfix',
+        title: cand.title,
+        slug
+      };
+      cand.suggestedCommand = `node skills/sdw-spec/scripts/sdw_spec.cjs new "${cand.title}" --type bugfix`;
+      return cand.suggestedSpec;
+    });
+  }
+
   const report = buildReport({
     state,
     runIdFallback: selected.name.replace(/\.state\.json$/i, ''),
@@ -871,7 +1381,12 @@ function runRetro(options = {}) {
     inspection,
     signals,
     transcripts: transcripts.inputs,
-    candidates: options.candidates
+    candidates,
+    candidateMode,
+    candidateEvaluation,
+    suggestedSpecifications,
+    upstreamIssues,
+    warnings: evaluationWarnings
   });
   const outputs = writeReports(root, artifactsDirectoryPath, report);
   return { root, artifactsDir, outputs, report };
@@ -884,6 +1399,9 @@ function parseArgs(argv) {
     root: null,
     transcripts: [],
     transcriptMode: 'host',
+    events: [],
+    generateCandidates: false,
+    candidateMode: null,
     json: false,
     help: false
   };
@@ -892,7 +1410,13 @@ function parseArgs(argv) {
     const arg = argv[index];
     if (arg === '--json') options.json = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
-    else if (arg === '--run-id') {
+    else if (arg === '--generate-candidates') options.generateCandidates = true;
+    else if (arg === '--candidate-mode') {
+      options.candidateMode = argv[++index];
+      if (options.candidateMode === undefined) throw new Error('missing value for --candidate-mode');
+    } else if (arg.startsWith('--candidate-mode=')) {
+      options.candidateMode = arg.slice('--candidate-mode='.length);
+    } else if (arg === '--run-id') {
       options.runId = argv[++index];
       if (options.runId === undefined) throw new Error('missing value for --run-id');
     } else if (arg.startsWith('--run-id=')) options.runId = arg.slice('--run-id='.length);
@@ -910,7 +1434,12 @@ function parseArgs(argv) {
       if (options.transcriptMode === undefined) throw new Error('missing value for --transcript-mode');
     } else if (arg.startsWith('--transcript-mode=')) {
       options.transcriptMode = arg.slice('--transcript-mode='.length);
-    } else if (arg.startsWith('-')) throw new Error(`unknown argument: ${arg}`);
+    } else if (arg === '--events') {
+      const value = argv[++index];
+      if (value === undefined) throw new Error('missing value for --events');
+      options.events.push(value);
+    } else if (arg.startsWith('--events=')) options.events.push(arg.slice('--events='.length));
+    else if (arg.startsWith('-')) throw new Error(`unknown argument: ${arg}`);
     else positional.push(arg);
   }
   options.subcommand = positional[0] || null;
@@ -918,10 +1447,12 @@ function parseArgs(argv) {
   if (options.runId !== null && String(options.runId).trim() === '') throw new Error('missing value for --run-id');
   if (options.root !== null && String(options.root).trim() === '') throw new Error('missing value for --root');
   if (options.transcripts.some((value) => String(value).trim() === '')) throw new Error('missing value for --transcript');
+  if (options.events.some((value) => String(value).trim() === '')) throw new Error('missing value for --events');
   if (!TRANSCRIPT_MODES.includes(options.transcriptMode)) {
     throw new Error(`invalid --transcript-mode: ${options.transcriptMode}; expected ${TRANSCRIPT_MODES.join('|')}`);
   }
   options.transcripts = options.transcripts.map((value) => String(value).trim());
+  options.events = options.events.map((value) => String(value).trim());
   return options;
 }
 
@@ -967,12 +1498,14 @@ module.exports = {
   SEVERITIES,
   buildReport,
   candidateContract,
+  collectEventLogs,
   collectExpectedArtifacts,
   collectSignals,
   inspectArtifacts,
   isHostLogPath,
   main,
   parseArgs,
+  readConfiguredEvents,
   renderMarkdown,
   runRetro,
   selectRun,

@@ -26,12 +26,16 @@ class ScmProvider {
     });
   }
 
-  async fetchWorkItem(itemId) {
+  async fetchWorkItem(itemId, options = {}) {
     throw new Error('fetchWorkItem must be implemented by provider.');
   }
 
   async queryWorkItems(query) {
     throw new Error('queryWorkItems must be implemented by provider.');
+  }
+
+  async createWorkItem(options = {}) {
+    throw new Error('createWorkItem must be implemented by provider.');
   }
 
   async createPullRequest(options = {}) {
@@ -40,6 +44,11 @@ class ScmProvider {
 
   async findActivePullRequest(options = {}) {
     throw new Error('findActivePullRequest must be implemented by provider.');
+  }
+
+  // All-states lookup used by ship-pr before its pre-PR gates (spec 00180).
+  async findMergedPullRequest(options = {}) {
+    throw new Error('findMergedPullRequest must be implemented by provider.');
   }
 
   // Native watch capability: providers that can block until pull-request checks
@@ -77,6 +86,45 @@ class ScmProvider {
   async mergePullRequest(options = {}) {
     throw new Error('mergePullRequest must be implemented by provider.');
   }
+
+  async closeIssue(options = {}) {
+    validateCloseIssueInput(options);
+    throw new Error('closeIssue must be implemented by provider.');
+  }
+}
+
+// Shared closeIssue input contract (spec 00109): a numeric issueId is
+// required, repo coordinates must be owner/repo when supplied, and a
+// supplied comment must be a non-empty string. Validation runs before any
+// CLI call (and before dry-run short-circuits) so bad input never mutates.
+function validateCloseIssueInput(options = {}) {
+  const { issueId, repo, comment } = options || {};
+  if (issueId === undefined || issueId === null || String(issueId).trim() === '') {
+    throw new Error('issueId is required for closeIssue.');
+  }
+  if (!/^\d+$/.test(String(issueId).trim())) {
+    throw new Error(`issueId must be numeric for closeIssue: ${issueId}`);
+  }
+  let repoValue = null;
+  if (repo !== undefined && repo !== null && String(repo).trim() !== '') {
+    repoValue = String(repo).trim();
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoValue)) {
+      throw new Error(`repo must be in owner/repo form for closeIssue: ${repo}`);
+    }
+  }
+  let commentValue = null;
+  if (comment !== undefined && comment !== null) {
+    if (typeof comment !== 'string' || comment.trim() === '') {
+      throw new Error('comment must be a non-empty string for closeIssue.');
+    }
+    commentValue = comment.trim();
+  }
+  return {
+    issueId: String(issueId).trim(),
+    repo: repoValue,
+    comment: commentValue,
+    dryRun: Boolean(options && options.dryRun)
+  };
 }
 
 /**
@@ -165,5 +213,6 @@ module.exports = {
   htmlToMarkdown,
   assertResolutionComment,
   extractAcceptanceCriteria,
-  cliFailure
+  cliFailure,
+  validateCloseIssueInput
 };
