@@ -12,9 +12,17 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const isWin = process.platform === 'win32';
 const npmBin = isWin ? 'npm.cmd' : 'npm';
 
+// Pacote leaks the target install prefix as npm_config_prefix into
+// prepare scripts; strip npm_config_* so installs land in this package.
+const cleanEnv = { ...process.env };
+for (const key of Object.keys(cleanEnv)) {
+  if (key.startsWith('npm_config_')) delete cleanEnv[key];
+}
+
 function run(args) {
   const result = spawnSync(npmBin, args, {
     cwd: root,
+    env: cleanEnv,
     stdio: 'inherit',
     shell: isWin,
   });
@@ -29,7 +37,7 @@ if (!existsSync(path.join(root, 'node_modules', 'typescript', 'bin', 'tsc'))) {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
   const range = String(pkg.devDependencies?.typescript || '5.7.3');
   const pin = range.match(/\d+\.\d+\.\d+/)?.[0] || range;
-  run(['install', '--no-save', '--ignore-scripts', `typescript@${pin}`]);
+  run(['install', '--no-save', '--ignore-scripts', '--prefix', root, `typescript@${pin}`]);
 }
 
 run(['run', 'build']);
