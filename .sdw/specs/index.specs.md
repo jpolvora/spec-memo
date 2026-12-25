@@ -13,4 +13,4 @@ Central repository index tracking specification lifecycle states, metadata, and 
 | Prefix | Slug | Title | Status | Priority | Source | Spec Date | Validation | Archival Date |
 |---|---|---|---|---|---|---|---|---|
 | 00001 | 00001-dsh-specmemo-bridge | DSH spec-memo memory bridge plugin | completed | medium | local | 2026-10-30 | PASS | - |
-| 00002 | 00002-migrate-spec-memo-development-harness-fr | Migrate spec-memo development harness from ws-* skills to SDW (spec-driven-workflow) and relocate ws-memo/ws-session-tracking product skills to skills/ as redistribution source | pending | medium | local | 2026-12-25 | PASS | - |
+| 00002 | 00002-migrate-spec-memo-development-harness-fr | Migrate spec-memo development harness from ws-* skills to SDW (spec-driven-workflow) and relocate ws-memo/ws-session-tracking product skills to skills/ as redistribution source | completed | medium | local | 2026-12-25 | PASS | - |
