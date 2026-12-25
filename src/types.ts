@@ -720,6 +720,8 @@ export interface GcResult {
   plansArchivedCount?: number;
   compactedPlansCount: number;
   compactedLogsCount?: number;
+  /** Resolved records kept as retained history outside archive/purge paths (AC12). */
+  resolvedRetainedCount?: number;
   rebuiltFts: boolean;
   rebuiltViews: boolean;
   dryRun: boolean;
@@ -727,6 +729,7 @@ export interface GcResult {
     purgedFiles: string[];
     compactedPlans: string[];
     compactedLogs?: string[];
+    resolvedRetainedIds?: string[];
   };
 }
 

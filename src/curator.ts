@@ -83,6 +83,7 @@ function sweepExpiredRecords(
   decisionsArchivedCount: number;
   plansArchivedCount: number;
   purgedFiles: string[];
+  resolvedRetainedIds: string[];
 } {
   let purgedScratchCount = 0;
   let purgedReviewCount = 0;
@@ -90,8 +91,11 @@ function sweepExpiredRecords(
   let decisionsArchivedCount = 0;
   let plansArchivedCount = 0;
   const purgedFiles: string[] = [];
+  const resolvedRetainedIds: string[] = [];
 
-  for (const subdir of EXPIRATION_SWEEP_DIRS) {
+  // AC12: resolved records are retained history in every record dir, specs included.
+  // The specs dir is scan-only here: active specs keep their prior never-swept treatment.
+  for (const subdir of [...EXPIRATION_SWEEP_DIRS, 'specs'] as const) {
     const dir = path.join(projectDir, subdir);
     if (!fs.existsSync(dir)) continue;
 
@@ -102,7 +106,12 @@ function sweepExpiredRecords(
         const content = fs.readFileSync(filePath, 'utf8');
         const record = parseRecord(content, filePath);
         const fm = record.frontmatter;
-        if (fm.status === 'archived' || fm.status === 'resolved' || fm.compacted) continue;
+        if (fm.status === 'resolved') {
+          resolvedRetainedIds.push(String(fm.id));
+          continue;
+        }
+        if (subdir === 'specs') continue;
+        if (fm.status === 'archived' || fm.compacted) continue;
 
         const defaultDays = defaultTtlDaysForKind(fm.kind, options.scratchTtlDays, options.reviewTtlDays);
         if (!isRecordExpiredAt(fm, options.now, defaultDays)) continue;
@@ -169,7 +178,8 @@ function sweepExpiredRecords(
     trapsArchivedCount,
     decisionsArchivedCount,
     plansArchivedCount,
-    purgedFiles
+    purgedFiles,
+    resolvedRetainedIds
   };
 }
 
@@ -464,13 +474,15 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
       plansArchivedCount,
       compactedPlansCount,
       compactedLogsCount,
+      resolvedRetainedCount: sweep.resolvedRetainedIds.length,
       rebuiltFts,
       rebuiltViews: !dryRun,
       dryRun,
       details: {
         purgedFiles,
         compactedPlans,
-        compactedLogs: logCompaction.unlinkedFiles
+        compactedLogs: logCompaction.unlinkedFiles,
+        resolvedRetainedIds: sweep.resolvedRetainedIds
       }
     };
     });

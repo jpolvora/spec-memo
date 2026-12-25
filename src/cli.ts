@@ -847,7 +847,11 @@ ${tool.description}
 
 Properties:
 ${Object.entries(tool.inputSchema.properties)
-  .map(([prop, val]) => `  --${prop.padEnd(14)} ${(val as { description?: string }).description || ''}`)
+  .map(([prop, val]) => {
+    // AC11: document the kebab-case CLI spelling for the search inactive opt-in.
+    const flag = prop === 'includeInactive' ? 'include-inactive' : prop;
+    return `  --${flag.padEnd(14)} ${(val as { description?: string }).description || ''}`;
+  })
   .join('\n')}
 
 Options:
@@ -4374,6 +4378,10 @@ async function runCliInner(
         }
         if (g.plansArchivedCount != null && g.plansArchivedCount > 0) {
           console.log(`  Archived expired plans:        ${g.plansArchivedCount}`);
+        }
+        if ((g.resolvedRetainedCount || 0) > 0) {
+          const retainedIds = g.details?.resolvedRetainedIds || [];
+          console.log(`  Resolved records retained as history: ${g.resolvedRetainedCount}${retainedIds.length ? ` (${retainedIds.join(', ')})` : ''}`);
         }
         console.log(`  Compacted shipped plans:       ${g.compactedPlansCount}`);
         console.log(`  Compacted historical logs:     ${g.compactedLogsCount || 0}`);

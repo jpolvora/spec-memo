@@ -990,12 +990,14 @@ Requires Node.js 22.20 or later (`.nvmrc` pins Node 22). The spec-memo-owned pro
 | `status` | Query read-only operational dashboard, daemon reachability, configuration, and storage statistics (aliases: `info`, `state`, `setup --check`) | `--check`, `--cwd`, `--vaultRoot`, `--json` |
 | `setup` | Configure deployment mode & agent host MCP wiring | `--mode`, `--url`, `--host`, `--print-mcp`, `--write-mcp`, `--json` |
 | `bootstrap` | Compile token-budgeted session brief (dump-free by default; no session history unless `continuation`) | `--maxBytes` (overrides `config.json` `bootstrap.maxBytes`, default 8192), `--query`, `--path`, `--slug`, `--session-id`, `--explain`, MCP `continuation` (alias `resume`, default `false`) |
-| `search` | Filtered FTS5 retrieval across records | `--kind`, `--tags`, `--path`, `--all`, `--sort` (`relevance`\|`occurrences`\|`updated`\|`hits`), `--hit-ids`, `--session-id`, `--explain`, `--include-expired`, `--as-of` |
+| `search` | Filtered FTS5 retrieval across records (defaults exclude inactive `resolved`/`archived`/`superseded`; pass `--include-inactive` or an explicit `--status` to recall them) | `--kind`, `--tags`, `--path`, `--all`, `--sort` (`relevance`\|`occurrences`\|`updated`\|`hits`), `--hit-ids`, `--session-id`, `--explain`, `--include-expired`, `--include-inactive`, `--as-of` |
 | `get` | Read one record by id or kind+slug (eligible kinds bump `hits`) | `--id` or `--kind`+`--slug`, `--session-id` |
 | `upsert` | Create or update typed memory record. Object-shaped `pathPatterns`/`tags`/`linkedPaths` return `Invalid record frontmatter` (never a raw `TypeError`); string scalars coerce to one-element arrays | `--kind`, `--title`, `--severity`, `--path-patterns`, `--body` |
 | `append` | Append chronological event log | `--event`, `--kind` |
-| `forget` | Archive or permanently delete record | `--id`, `--purge` |
-| `gc` | Apply TTL retention and compact plans | `--dry-run`, `--project`, `--purge` |
+| `forget` | Archive or permanently delete record (use `memo resolve` instead when the underlying issue is fixed) | `--id`, `--purge` |
+| `resolve` | Mark a record resolved (issue fixed): status `resolved` with `resolvedAt`, `--reason`, and proof (`--pr`, `--commit` into `verifiedAtSha`); file retained as history, no tombstone. Also a `prompt` action | `--id` or positional id, `--kind`+`--slug`, `--reason`, `--pr`, `--commit` |
+| `reactivate` | Return a resolved record to `active`, clearing active resolution fields and appending the cycle to `resolutionHistory`. Also a `prompt` action | `--id` or positional id, `--kind`+`--slug` |
+| `gc` | Apply TTL retention and compact plans (resolved records are always retained as history — never archived or purged; `--dry-run` names them under `resolvedRetainedCount` / `details.resolvedRetainedIds`) | `--dry-run`, `--project`, `--purge` |
 | `promote` | Safe export of record to product repo | `--id`, `--to`, `--format` (`raw`/`adr`/`madr`/`skill`), `--force`, `--limit` |
 | `check_version` / `check-version` | Compare running version to npm latest | `--json` |
 | `install_skills` / `install-skills` | Install `ws-memo` / `ws-session-tracking` into selected local or global host roots | `--scope`, `--host`, `--conflictPolicy`, `--yes`, `--dry-run`, `--json` |
