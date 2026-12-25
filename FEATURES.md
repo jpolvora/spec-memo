@@ -200,6 +200,8 @@ Out of this repo’s Phase 1. Listed so agents do not invent it early.
 | Human README | `[x]` [`README.md`](README.md) |
 | Runtime (Phases 1–7 complete) | `[x]` |
 | Living feature wiki & published site (`docs/wiki/`, `ws-wiki` generator, CI drift gate) | `[x]` |
+| SDW development harness (18 `sdw-*` skills, `.sdw/config.json`, `.sdw/specs/` registry) | `[x]` |
+| Product skills canonical source under `skills/ws-memo`, `skills/ws-session-tracking` (redistributed via npm + `memo install-skills`) | `[x]` |
 
 
 

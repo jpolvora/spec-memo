@@ -965,6 +965,24 @@ memo reconcile --clean-sidecars
 
 ---
 
+## Development workflow (SDW)
+
+This repository is developed with [Spec-Driven Workflow](https://github.com/jpolvora/spec-driven-workflow) (SDW): 18 `sdw-*` skills installed consumer-local under `.agents/skills/` (see `skills-lock.json`), workspace config in `.sdw/config.json`, and specifications of record in `.sdw/specs/` (registry: `index.specs.md`). SDW is a development-harness dependency only; the shipped `spec-memo` product has no SDW runtime dependency.
+
+```bash
+# Install all partners (18 sdw-* skills) into ./.agents/skills/
+npx skills add jpolvora/spec-driven-workflow --skill sdw-router --skill sdw-config --skill sdw-doctor --skill sdw-spec --skill sdw-run --skill sdw-batch --skill sdw-retro --skill sdw-monitor --skill sdw-yolo --skill sdw-rules --skill sdw-security-checks --skill sdw-code-review --skill sdw-fixer --skill sdw-memory --skill sdw-ship-pr --skill sdw-changelog --skill sdw-project --skill sdw-verify -a opencode -a cursor -y
+
+# Initialize/refresh the .sdw/ workspace and verify the installation
+node .agents/skills/sdw-config/scripts/sdw_config.cjs init
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+```
+
+Requires Node.js 22.20 or later (`.nvmrc` pins Node 22). The spec-memo-owned product skills `ws-memo` and `ws-session-tracking` live in `skills/` as canonical source and are redistributed to consumers via the npm package and `memo install-skills` (destinations remain `<consumer>/.agents/skills/ws-*`). The pre-SDW specification archive under `.agents/specs/` is historical record; new specs go in `.sdw/specs/`.
+
+---
+
 ## 📋 Command & Tool Reference
 
 | Command / Tool | Role | Key Options |
