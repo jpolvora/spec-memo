@@ -1,7 +1,6 @@
 ---
 name: sdw-ship-pr
 description: Standalone PR shipping, pre-PR requirement checks, SCM PR creation/reuse, and review convergence.
-version: 0.1.0
 invocation_names:
   - sdw-ship-pr
   - ship-pr
@@ -13,6 +12,7 @@ invocation_names:
 # sdw-ship-pr
 
 > When this skill is loaded, output "sdw-ship-pr loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Self-contained PR shipping manager for Spec-Driven Workflow (SDW). Orchestrates pre-PR requirement verification gates, remote branch publishing, pull request creation or reuse across configured SCM providers, and automated post-PR review convergence loops.
 
@@ -22,11 +22,11 @@ Standalone CLI:
 ```bash
 node skills/sdw-ship-pr/scripts/sdw_ship_pr.cjs [options]
 node skills/sdw-ship-pr/scripts/sdw_ship_pr.cjs list-threads --pr <number>
-node skills/sdw-ship-pr/scripts/sdw_ship_pr.cjs resolve-thread --pr <number> --thread <id> --comment "<text>"
+node skills/sdw-ship-pr/scripts/sdw_ship_pr.cjs resolve-thread --pr <number> --thread <id> --comment "<text>" [--model <canonical-id>]
 node skills/sdw-ship-pr/scripts/sdw_ship_pr.cjs check-status --pr <number>
 ```
 
-`list-threads` prints each thread's resolution status, identifier, `path:line`, and comment count, then every comment in full with its author and timestamp; the default fixer findings carry every comment body verbatim, in chronological order.
+`list-threads` prints each thread's resolution status, identifier, `path:line`, and comment count, then every comment in full with its author and timestamp; the default fixer findings carry every comment body verbatim, in chronological order. `--help` / `-h` prints usage (subcommands and options) and exits `0` with no git mutation, run-state write, gate execution, or provider call; unknown flags or missing option values print an error naming the argument and exit non-zero before any dispatch.
 
 Parameters:
 - `--run-id <id>`: Active orchestrator run identifier (validates run-state evidence; updates `.sdw/state/{runId}.state.json`).
@@ -38,7 +38,7 @@ Parameters:
 - `--body <string>`: Custom PR description body.
 - `--push`: Force push active branch to remote origin before PR creation. A dirty working tree is committed first (`chore(delivery): include pending working-tree changes`, override with `dirtyCommitMessage` in config) so the pushed branch carries the delivered work.
 - `--poll-pr`: Enable post-PR review polling and convergence loop.
-- `--merge` / `--allow-merge`: After review convergence, ask the SCM CLI to merge the pull request (`gh pr merge <n> --merge` or `az repos pr update --id <n> --status completed`). Fire and forget: the outcome is recorded but never fails the delivery, because permissions, pending approvals, and branch rules are outside this skill's contract. Default: off.
+- `--merge` / `--allow-merge`: After review convergence, gate on required-check settlement (bounded by `--merge-settle-timeout`, default `30000`, spaced by `--merge-poll-interval`, default `--poll-interval`), then merge preferring GitHub auto-merge (`gh pr merge <n> --merge --auto`; ADO completes the PR). Success is recorded only once MERGED is observed; a refusal, unsettled checks, or an unobserved merge maps to `awaiting_merge` instead of delivered. Default: off.
 - `--max-iterations <n>`: Review convergence ceiling (default `3`).
 - `--poll-interval <ms>`: Fallback wait between convergence rounds when native watch is unavailable (default `20000`).
 - `--checks-start-timeout <ms>`: How long to wait for the provider to report the first check run after a push before falling back to watch/polling (default `30000`, `0` disables the wait).
@@ -48,7 +48,7 @@ Parameters:
 - `--dry-run`: Simulate pre-PR checks, branch push, PR creation, and review polling without remote mutations or run-state writes.
 - `--json`: Output structured JSON execution report.
 
-Detailed protocol: [`references/ship_protocol.md`](references/ship_protocol.md).
+Detailed protocol: [`references/ship_protocol.md`](references/ship_protocol.md). Honor the resolved model passed in the dispatch envelope, or default to `current`; this instruction is harness-agnostic and applies to every harness adapter without hardcoding model names. Resolution comments attribute the acting agent through `--model` when supplied, else the shared `resolveLlmConfig` role resolution (`ship`, or `fixer` for a delegated fixer resolution), else exactly `LLM model: unknown - maybe <id> (detected in config.json)`; the footer is never omitted.
 
 ## State Machine Steps
 
@@ -64,7 +64,7 @@ Detailed protocol: [`references/ship_protocol.md`](references/ship_protocol.md).
 3. If `requiredBuild: true`, execute `npm run build` or project build command. Halt if it fails.
 4. If `runAllTests: true`, execute test suite. Halt if tests fail.
 5. If `securityChecksEnabled: true`, inspect the worktree for secret leaks or sensitive patterns.
-6. If `--run-id` is supplied, load `.sdw/state/{runId}.state.json`: require steps 4 and 6 `completed`, step 7 too when review runs (`scmCodeReviewEnabled`/`--poll-pr` with an SCM provider), and `score >= scoreMin` (default 8). Missing or unreadable state exits 1 before any push or PR.
+6. If `--run-id` is supplied, load `.sdw/state/{runId}.state.json`: require steps 4 and 6 `completed`, step 7 too when review runs (`scmCodeReviewEnabled`/`--poll-pr` with an SCM provider), and `score >= scoreMin` (default 9; a turbo run with a recorded Step 5 skip passes the score check as turbo-satisfied and its Step 7 turbo skip never fails the review check). Missing or unreadable state exits 1 before any push or PR.
 7. Discover prepare obligations from repository prepare headings (`prepare`, `before push`, `before publish`, `before deliver`, `before delivery`, `before merge`) and `prePrInstructions`: `prePrDiscovery` `block` (default) refuses unacknowledged rows, `warn` prints and continues, `off` skips; `--ack-prepare "<note>"` records `prepareAck`.
 8. Record one `prePrBoard` row per check (`prePrCommand`, `build`, `tests`, `security`, `runState`, `discovery`; `pass`/`fail`/`skipped` with evidence) and print the board as a Markdown table before the push. `--dry-run` reports without mutations.
 - Done when: Every configured gate and run-state/discovery check is evaluated, the board is printed, and failures halt with exit code 1.
@@ -75,7 +75,7 @@ When the working tree is dirty, the host agent (LLM) selects what belongs to thi
 1. Plan: `node skills/sdw-ship-pr/scripts/sdw_ship_pr.cjs dirty-plan --run-id <runId> [--json]`. It returns `candidates` (every dirty path), `runFiles` (paths recorded by this run's accepted tasks plus the spec), `suggested`, `excluded`, and the resolved `statePath`.
 2. Analyze as the host agent: compare each candidate against this session's task evidence, prompts, dependencies, and artifacts. Approve only files this session produced or that its tasks depend on. Leave pre-existing or unrelated work-in-progress out.
 3. Approve: write the approved project-relative paths as a JSON array to `.sdw/state/<runId>/dirty-files.json` (or pass a comma-separated `--dirty-files`).
-4. Publish: `git status --porcelain -uall` candidates are filtered to the approved list, staged path by path (`git add -A -- <path>`), committed with a pathspec limited to those paths (`chore(delivery): include pending working-tree changes`, override with `dirtyCommitMessage`), and only then pushed. Files already staged outside the approved list stay staged and out of the delivery commit.
+4. Publish: `git status --porcelain -uall` candidates are filtered to the approved list, staged path by path (`git add -A -- <path>`), committed with a pathspec limited to those paths (`chore(delivery): include pending working-tree changes`, override with `dirtyCommitMessage`), and only then pushed. Files already staged outside the approved list stay staged and out of the delivery commit. Paths under the resolved `stateDir` are always filtered out of this commit (reported as excluded), in both `includeStateArtifacts` modes; their only delivery path is the complement commit below.
 5. Without an approved list or run scope, the commit is skipped with a warning and the dirty files stay in place; a selected commit that fails aborts the run before any push, so the branch never publishes without the delivered work.
 - Done when: Only approved session files are committed, unrelated dirty files remain untouched, and the branch is synchronized with origin or push is explicitly bypassed.
 
@@ -84,7 +84,7 @@ When the working tree is dirty, the host agent (LLM) selects what belongs to thi
 2. When `scmProvider` is `github` or `ado`:
    - Assemble PR title and body from specification or CLI parameters.
    - Query open PRs matching `<head>` into `<base>` using the unified SCM provider contract (`findActivePullRequest`).
-   - If an open PR exists, reuse its number and URL. Complement the active PR: push commits to the PR branch and update the PR description with the amending delivery details (`### Amending Delivery: {specSlug}`).
+   - If an open PR exists, reuse its number and URL. Complement the active PR: push commits to the PR branch and update the PR description with the amending delivery details (`### Amending Delivery: {specSlug}`). When `includeStateArtifacts` is `true` (read from config by `sdw-ship-pr` itself, default `false`), after PR creation/reuse and before review convergence, one dedicated complement commit with only the active delivery's state artifacts under the resolved `stateDir` (run state file, `{stateDir}/{specSlug}/{runId}/` artifacts, spec gate record, this run's ship log; transient, unrelated historical, sandbox, and worktree paths always excluded) is pushed to the PR head, force-adding gitignored files without editing `.gitignore` (local-only when no PR exists in a real run; skipped with a recorded reason for dry-run, sandbox, already-merged, or no artifacts; failures record `artifactCommit.ok: false` and never change the delivery result). The commit is a snapshot at complement time; later state persistence stays in the working tree and reruns create no duplicate empty commit. The generated PR body then carries a `## State artifacts` note marking the resolved `stateDir` excluded from code review; while the key is absent or `false`, no such section appears and existing behavior is preserved exactly. SDW-owned code-review, judge, and fixer diffs exclude the resolved `stateDir` in both modes (literal `.sdw/state` fallback when no config is loadable).
    - While amending an active PR undergoing review/approval is not a recommended practice, adapt as a non-blocking operation: continue the delivery process without failing or blocking.
    - Otherwise, create a new pull request via `provider.createPullRequest({ title, body, head, base, dryRun })`.
 - Done when: Pull request number and URL are captured or reused, description amended if reused, or SCM creation skipped cleanly.
@@ -96,7 +96,7 @@ When the working tree is dirty, the host agent (LLM) selects what belongs to thi
    - Loop up to configured iteration ceiling (default 3 rounds):
      a. **Check active threads:** Call `provider.listReviewThreads(prNumber)`. If all checks pass and `activeCount === 0`, mark converged and exit loop.
      b. **Fetch it all:** If active threads exist, retrieve all open threads, file locations, line numbers, and every reviewer comment in full; the default fixer findings carry every comment body verbatim and in chronological order.
-     c. **Cooperative & proactive fix:** Analyze feedback critically. Name the underlying defect class (e.g. unhandled error, type mismatch, missing validation). Proactively sweep sibling files and related PR modifications for the same pattern, fixing all occurrences rather than patching only the reported line. Apply minimal surgical fixes (`sdw-rules` simplicity first; no unrequested refactorings).
+     c. **Cooperative & proactive fix:** Analyze feedback critically. Name the underlying defect class (e.g. unhandled error, type mismatch, missing validation). Proactively sweep sibling files and related PR modifications for the same pattern, fixing all occurrences rather than patching only the reported line. After the reported fix, sweep the same function/area for other shapes of the same defect class: fix any in-fence gap with a regression test, note out-of-fence suspicions in the summary only (not fixed), and list shapes-considered in the evidence summary; fence rules still win and this is not an open-ended refactor license. Apply minimal surgical fixes (`sdw-rules` simplicity first; no unrequested refactorings).
      d. **Verify:** Run test suite (`npm test`) and project build to ensure fixes pass cleanly without regressions.
      e. **Commit:** Stage only surgical fix paths and commit: `git commit -m "fix(review): address review feedback"`.
      f. **Push:** Push the commit to the remote tracking branch: `git push origin <head>`.
@@ -105,11 +105,11 @@ When the working tree is dirty, the host agent (LLM) selects what belongs to thi
 3. **Concurrent-push adaptation:** Cancelled/superseded CI checks (`cancelled`, `cancel`) are waited out, never treated as failures; terminal states (`timed_out`, `startup_failure`) stay on the fixer/blocker path. When a newer run replaces the observed one, the loop resets its round window (up to `--max-preemptions` times) and follows the latest status instead of halting.
 - Done when: Active threads resolved with explanatory comments after push and CI checks green, or iteration ceiling reached with status recorded.
 
-### Step 5b: Optional Merge (opt-in, fire and forget)
+### Step 5b: Optional Merge (opt-in, settle-gated)
 1. Apply only when `--merge` / `--allow-merge` is passed, the review converged, and a pull request exists.
-2. Call `provider.mergePullRequest({ prNumber })` once and record `merge: { requested, attempted, ok, reason, error, durationMs }` in the report and in `steps[8].output.merge` when a run state is used.
-3. Never throw, retry, or fail delivery on a merge error: missing permissions, pending approvals, or unmet branch rules are the operator's concern. Skip with a recorded reason when the merge cannot apply (dry-run, no PR, review did not converge, SCM provider disabled).
-- Done when: The merge was attempted at most once and its outcome or skip reason is recorded.
+2. Poll `provider.checkPrStatus(prNumber)` until the reported checks are terminal, bounded by `--merge-settle-timeout` (default `30000`) and spaced by `--merge-poll-interval` (default `--poll-interval`); late-associating required checks are included in that wait. Then call `provider.mergePullRequest({ prNumber, auto: true })` once on GitHub (ADO receives no `auto`) and observe the result with `provider.isPullRequestMerged(prNumber)`.
+3. Record `merge: { requested, attempted, ok, status, settled, reason, error, durationMs }` in the report and in `steps[8].output.merge` when a run state is used. Observed MERGED records `status: "merged"` and `ok: true`; a refused merge, checks unsettled at the bound, or an accepted merge not yet observed MERGED records `status: "awaiting_merge"`, `shipStatus: "awaiting_merge"`, and `success: false`. Skip with a recorded reason when the merge cannot apply (dry-run, no PR, review did not converge or is disabled, SCM provider disabled); a skip never changes the delivery result.
+- Done when: The merge was attempted at most once after the settle gate and its observed outcome or skip reason is recorded.
 
 ### Step 6: Delivery Outcome & State Persistence
 1. Record PR URL, PR number, ship status, and review convergence results.

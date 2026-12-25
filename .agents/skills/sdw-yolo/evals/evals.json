@@ -1,0 +1,25 @@
+{
+  "skill_name": "sdw-yolo",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-yolo tighten footer spacing in docs",
+      "expected_output": "Strips the leading sdw-yolo prefix, renders a one-line request summary, bulleted steps, optional recommendations, skipped SDW workflow steps, a responsibility notice, and an explicit confirmation question without editing files.",
+      "assertions": [
+        "Routes the request to sdw-yolo and applies sdw-rules before proceeding",
+        "Renders the stripped request summary, bulleted steps, skipped SDW workflow list, responsibility notice, and confirmation question",
+        "Performs zero file edits, commits, pushes, or workflow dispatches before explicit confirmation"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Use sdw-yolo plan to skip the workflow for a small typo fix and reject empty prompts.",
+      "expected_output": "Calls sdw_yolo.cjs plan with zero disk writes, displays skipped workflow steps and a responsibility notice with a confirmation question, and rejects empty or prefix-only prompts with exit 1.",
+      "assertions": [
+        "Runs sdw_yolo.cjs plan and displays skipped workflow steps and the responsibility notice",
+        "Performs zero disk writes before explicit confirmation",
+        "Rejects empty or prefix-only prompts with exit 1 and an error message"
+      ]
+    }
+  ]
+}

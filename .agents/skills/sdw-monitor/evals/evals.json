@@ -1,0 +1,25 @@
+{
+  "skill_name": "sdw-monitor",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Run sdw-monitor --once --json on {projectRoot} to inspect active runs and batches.",
+      "expected_output": "A pure JSON snapshot reports runs, batches, git state, sandboxes, and heuristic process hints without writing any files.",
+      "assertions": [
+        "Loads sdw-monitor and applies sdw-rules before collecting the snapshot",
+        "Reports runs, batches, git state, sandboxes, and heuristic process hints in pure JSON",
+        "Keeps the snapshot strictly read-only without writing or deleting files under {projectRoot}"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Use sdw-monitor --until run_finished --timeout-ms 5000 on {projectRoot}, and verify invalid --interval values fail.",
+      "expected_output": "Waits for the requested lifecycle event and exits 0 on match, non-zero on timeout, and exit 1 on invalid --interval or unknown event names.",
+      "assertions": [
+        "Emits the matching run_finished lifecycle event and exits 0 when observed before timeout",
+        "Exits non-zero without hanging when --timeout-ms expires before the requested event",
+        "Rejects invalid --interval values or unknown event names with exit 1 and an error message"
+      ]
+    }
+  ]
+}

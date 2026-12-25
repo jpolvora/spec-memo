@@ -8,6 +8,18 @@ function normalizePath(p) {
   return String(p || '').replace(/\\/g, '/');
 }
 
+function stripMatchingSurroundingQuotes(value) {
+  const trimmed = String(value == null ? '' : value).trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' || first === "'") && first === last) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 function findProjectRoot(startDir) {
   let curr = path.resolve(startDir || process.cwd());
   while (true) {
@@ -83,7 +95,13 @@ function parseArgs(args) {
  */
 function cmdDoctor(options) {
   const root = path.resolve(options.root || findProjectRoot());
-  const skillsDir = path.join(root, 'skills');
+  // Canonical skills/ wins when present (upstream repo); a fresh skeleton
+  // provisions skills only vendored under .agents/skills/, so fall back there.
+  const canonicalSkillsDir = path.join(root, 'skills');
+  const consumerSkillsDir = path.join(root, '.agents', 'skills');
+  const skillsDir = fs.existsSync(canonicalSkillsDir)
+    ? canonicalSkillsDir
+    : (fs.existsSync(consumerSkillsDir) ? consumerSkillsDir : canonicalSkillsDir);
   const violations = [];
   const checkedSkills = [];
 
@@ -136,7 +154,20 @@ function cmdDoctor(options) {
       });
     }
 
-    // 3. Every skill except sdw-rules must reference the shared rules skill.
+    // 3. Product-skill purity: no root harness document tokens in SKILL.md prose.
+    const harnessDocRe = /\b(AGENTS|README|GLOSSARY|FEATURES)\.md\b/gi;
+    lines.forEach((lineText, idx) => {
+      for (const match of String(lineText).matchAll(harnessDocRe)) {
+        violations.push({
+          skill: skillName,
+          rule: 'harness_document_reference',
+          line: idx + 1,
+          message: `SKILL.md in "${skillName}" (skills/${skillName}/SKILL.md) at line ${idx + 1} references root harness document "${match[0]}"`
+        });
+      }
+    });
+
+    // 4. Every skill except sdw-rules must reference the shared rules skill.
     if (skillName !== 'sdw-rules') {
       if (/sdw-rules/i.test(content)) {
         skillInfo.referencesRules = true;
@@ -231,6 +262,42 @@ function cmdAuditSpec(specPath, options) {
         rule: 'composite_acceptance_criteria',
         message: `Composite acceptance criteria detected (split into atomic criteria): "${acText.slice(0, 80)}..."`
       });
+    }
+  }
+
+  // Check 4 (CR-003): mirror the validate_spec invariants gate applicability
+  // signal so audit-spec flags applicable imported specs (persisted state,
+  // shared files, or cross-skill contracts) that lack the section. Local and
+  // already-approved/implemented specs stay outside, as in validate_spec.cjs.
+  const fmMatch = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
+  const fmValue = (key) => {
+    if (!fmMatch) return null;
+    const m = fmMatch[1].match(new RegExp(`^${key}:\\s*(.*)$`, 'm'));
+    return m ? stripMatchingSurroundingQuotes(m[1]) : null;
+  };
+  const descriptionMatch = content.match(/## Description\s*\n([\s\S]*?)(?=\n## |$)/);
+  const acText = [...content.matchAll(/^- AC\d+:.*$/gm)].map((row) => row[0]).join('\n');
+  const invariantsApplicable = ['github', 'azure-devops'].includes(fmValue('source'))
+    && ['draft', 'awaiting-approval'].includes(fmValue('status'))
+    && /(?:persist|state|shared|contract|cross-skill|on-disk|database|multi-step|lifecycle)/i.test(`${descriptionMatch ? descriptionMatch[1] : ''}\n${acText}`);
+  if (invariantsApplicable) {
+    const heading = '## Invariants & Edge Cases';
+    if (!new RegExp(`^${heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'm').test(content)) {
+      findings.push({
+        severity: 'warning',
+        rule: 'missing_invariants_section',
+        message: 'Specification touches persisted state, shared files, or cross-skill contracts but is missing the "## Invariants & Edge Cases" section (or explicit n/a because <reason>).'
+      });
+    } else {
+      const bodyMatch = content.match(/## Invariants & Edge Cases\s*\n([\s\S]*?)(?=\n## |$)/);
+      const body = bodyMatch ? bodyMatch[1].trim() : '';
+      if (!body || /^n\/?a$/i.test(body) || /^(?:tbd|todo|placeholder)$/i.test(body)) {
+        findings.push({
+          severity: 'warning',
+          rule: 'invariants_section_empty',
+          message: '"## Invariants & Edge Cases" must be non-empty or state n/a because <reason> for specs touching persisted state, shared files, or cross-skill contracts.'
+        });
+      }
     }
   }
 

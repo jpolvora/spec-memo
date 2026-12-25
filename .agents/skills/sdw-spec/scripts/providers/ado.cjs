@@ -10,8 +10,20 @@ const {
   htmlToMarkdown,
   assertResolutionComment,
   extractAcceptanceCriteria,
-  cliFailure
+  cliFailure,
+  validateCloseIssueInput
 } = require('./base.cjs');
+
+// Spec 00080: both Azure DevOps URL shapes carry the organization and project,
+// so the import persists them as provenance for the work item coordinates.
+function coordinatesFromWorkItemUrl(url) {
+  const text = String(url || '');
+  const modern = text.match(/^https?:\/\/dev\.azure\.com\/([^/]+)\/([^/]+)\/_workitems/i);
+  if (modern) return { org: modern[1], project: modern[2] };
+  const legacy = text.match(/^https?:\/\/([^./]+)\.visualstudio\.com\/(?:DefaultCollection\/)?([^/]+)\/_workitems/i);
+  if (legacy) return { org: legacy[1], project: legacy[2] };
+  return { org: null, project: null };
+}
 
 class AzureDevOpsProvider extends ScmProvider {
   async fetchWorkItem(itemId) {
@@ -44,13 +56,32 @@ class AzureDevOpsProvider extends ScmProvider {
 
       const tags = rawTags.split(';').map(t => t.trim()).filter(Boolean);
 
+      // `az boards work-item show` returns the REST resource URL in `url`, which
+      // carries the organization but not the project. The web link carries both.
+      const webUrl = (data._links && data._links.html && data._links.html.href) || '';
+      const restUrl = data.url || '';
+      const url = webUrl || restUrl;
+      const coordinates = coordinatesFromWorkItemUrl(url);
+      const org = coordinates.org
+        || (String(url).match(/^https?:\/\/dev\.azure\.com\/([^/]+)\//) || [])[1]
+        || (String(restUrl).match(/^https?:\/\/dev\.azure\.com\/([^/]+)\//) || [])[1]
+        || null;
+      const project = coordinates.project || fields['System.TeamProject'] || null;
+      // Spec 00080: a partial import silently drops the provenance coordinates,
+      // so an item with no derivable coordinates is refused instead.
+      if (!org || !project) {
+        throw new Error(`Azure DevOps work item is missing the organization or project: ${url || '(no url)'}`);
+      }
+
       return {
         id: String(data.id || safeId),
         title,
         description,
         acceptanceCriteria,
         source: 'azure-devops',
-        url: data.url || (data._links && data._links.html && data._links.html.href) || '',
+        org,
+        project,
+        url,
         state,
         tags
       };
@@ -84,6 +115,59 @@ class AzureDevOpsProvider extends ScmProvider {
     }
   }
 
+  async createWorkItem(options = {}) {
+    const { title, body = '', organization, project } = options;
+    const type = options.type || options.workItemType || 'Task';
+    if (!title) {
+      throw new Error('title is required for Azure DevOps createWorkItem.');
+    }
+    const quote = (value) => `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`;
+    const parts = [
+      'az boards work-item create',
+      `--type ${quote(type)}`,
+      `--title ${quote(title)}`
+    ];
+    if (organization) parts.push(`--organization ${quote(organization)}`);
+    if (project) parts.push(`--project ${quote(project)}`);
+    parts.push(`--description ${quote(String(body || ''))}`);
+    parts.push('--output json');
+    let stdout;
+    try {
+      stdout = this.executor(parts.join(' '));
+    } catch (err) {
+      // Explicit non-zero exit proves no item was created: the caller drops
+      // its pending record on this throw.
+      const errMsg = err.stderr ? err.stderr.toString().trim() : err.message;
+      throw new Error(`Azure DevOps SCM Provider failed to create work item: ${errMsg}`);
+    }
+    let data = null;
+    try {
+      data = JSON.parse(String(stdout || ''));
+    } catch (e) {
+      data = null;
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      // az exited 0 but stdout is unparseable: the item may exist. Return an
+      // unparsed result (no id/url) so the caller keeps the pending dedupe
+      // record and reconciles by title instead of creating a duplicate.
+      return { id: '', title, url: '', state: '' };
+    }
+    const fields = data.fields || {};
+    const id = data.id !== undefined && data.id !== null ? String(data.id) : '';
+    const url = (data._links && data._links.html && data._links.html.href) || data.url || '';
+    const state = String(fields['System.State'] || 'new').toLowerCase();
+    if (!id || !url) {
+      // Parsed JSON that lacks the id or URL is also outcome-unknown.
+      return { id: '', title: fields['System.Title'] || title, url: String(url || ''), state };
+    }
+    return {
+      id,
+      title: fields['System.Title'] || title,
+      url: String(url),
+      state
+    };
+  }
+
   async findActivePullRequest(options = {}) {
     const { head, base } = options;
     if (!head) throw new Error('head branch is required for Azure DevOps findActivePullRequest.');
@@ -106,6 +190,45 @@ class AzureDevOpsProvider extends ScmProvider {
       };
     }
     return null;
+  }
+
+  // Spec 00180: all-states lookup so ship-pr can observe an already-merged PR
+  // before its pre-PR gates. findActivePullRequest stays active-only for reuse.
+  async findMergedPullRequest(options = {}) {
+    const { head, base } = options;
+    if (!head) throw new Error('head branch is required for Azure DevOps findMergedPullRequest.');
+    assertSafeRef(head, 'head');
+    if (base) assertSafeRef(base, 'base');
+
+    const baseFlag = base ? `--target-branch "${base}"` : '';
+    const checkCmd = `az repos pr list --source-branch "${head}" ${baseFlag} --status all --output json`;
+    let existing;
+    try {
+      existing = JSON.parse(this.executor(checkCmd) || '[]');
+    } catch (e) {
+      return null;
+    }
+    if (!Array.isArray(existing)) return null;
+    const pr = existing.find((row) => {
+      if (!row || typeof row !== 'object') return false;
+      const source = row.sourceRefName ? String(row.sourceRefName).replace('refs/heads/', '') : null;
+      if (source && source !== head) return false;
+      const target = row.targetRefName ? String(row.targetRefName).replace('refs/heads/', '') : null;
+      if (base && target && target !== base) return false;
+      return String(row.status || '').toLowerCase() === 'completed'
+        || String(row.state || '').toUpperCase() === 'MERGED'
+        || row.merged === true || row.prMerged === true;
+    });
+    if (!pr) return null;
+    return {
+      number: String(pr.pullRequestId || pr.id),
+      url: pr.url || (pr._links && pr._links.web && pr._links.web.href) || '',
+      head: pr.sourceRefName ? String(pr.sourceRefName).replace('refs/heads/', '') : head,
+      base: pr.targetRefName ? String(pr.targetRefName).replace('refs/heads/', '') : (base || 'main'),
+      title: pr.title || '',
+      state: 'MERGED',
+      mergedAt: pr.closedDate || null
+    };
   }
 
   async createPullRequest(options = {}) {
@@ -145,7 +268,7 @@ class AzureDevOpsProvider extends ScmProvider {
         body,
         reused: false,
         dryRun: true,
-        command: `az repos pr create --source-branch "${head}" ${base ? `--target-branch "${base}"` : ''} --title "${title}"`
+        command: `az repos pr create --source-branch "${head}" ${base ? `--target-branch "${base}"` : ''} --title "${title}" --output json`
       };
     }
 
@@ -157,16 +280,16 @@ class AzureDevOpsProvider extends ScmProvider {
       let descArg = '';
       if (body) {
         // `az repos pr create --description` takes literal values and does not expand `@file`.
-        // Pass each body line as its own quoted argument; Azure CLI joins them with newlines.
+        // Emit the whole multi-line body as ONE quoted token (same fix as
+        // createWorkItem); per-line tokens become rejected positional args.
         const quoteArg = value => `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`;
-        const bodyLines = String(body).split(/\r?\n/);
-        descArg = `--description ${bodyLines.map(quoteArg).join(' ')}`;
+        descArg = `--description ${quoteArg(String(body))}`;
       }
       const validWorkItems = Array.isArray(workItems)
         ? workItems.map(id => String(id).trim()).filter(id => /^\d+$/.test(id))
         : [];
       const workItemsArg = validWorkItems.length > 0 ? `--work-items ${validWorkItems.join(' ')}` : '';
-      const cmd = `az repos pr create --source-branch "${head}" ${baseArg} --title "${cleanTitle}" ${descArg} ${draftArg} ${workItemsArg} --output json`.trim().replace(/\s+/g, ' ');
+      const cmd = `az repos pr create --source-branch "${head}" ${baseArg} --title "${cleanTitle}" ${descArg} ${draftArg} ${workItemsArg} --output json`.trim();
       const stdout = this.executor(cmd);
       const data = JSON.parse(stdout);
 
@@ -235,12 +358,11 @@ class AzureDevOpsProvider extends ScmProvider {
       let descArg = '';
       if (finalBody) {
         const quoteArg = value => `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`;
-        const bodyLines = String(finalBody).split(/\r?\n/);
-        descArg = `--description ${bodyLines.map(quoteArg).join(' ')}`;
+        descArg = `--description ${quoteArg(String(finalBody))}`;
       }
       const titleArg = title ? `--title "${title.replace(/["`$\\]/g, '\\$&')}"` : '';
       if (descArg || titleArg) {
-        this.executor(`az repos pr update --id ${prNumber} ${titleArg} ${descArg}`.trim());
+        this.executor(`az repos pr update --id ${prNumber} ${titleArg} ${descArg} --output json`.trim());
       }
       return {
         number: String(prNumber),
@@ -267,30 +389,24 @@ class AzureDevOpsProvider extends ScmProvider {
         policies = [];
       }
 
-      const pendingCount = policies.filter(p => {
-        const s = String(p.status || '').toLowerCase();
-        return s === 'running' || s === 'queued' || s === 'in_progress';
-      }).length;
+      // Only known terminal pass states count as passed (spec 00099):
+      // Azure DevOps reports 'approved' and 'notApplicable' for policies
+      // that need no further action. Unknown/non-terminal states are
+      // pending, never passed.
+      const passedStates = new Set([
+        'pass', 'passed', 'success', 'successful', 'succeeded',
+        'neutral', 'skipped', 'skipping', 'approved', 'notapplicable'
+      ]);
+      const failedStates = new Set(['rejected', 'broken', 'failed']);
+      const isPassedPolicy = p => passedStates.has(String(p.status || '').toLowerCase());
+      const isFailedPolicy = p => failedStates.has(String(p.status || '').toLowerCase());
+      const failedCount = policies.filter(isFailedPolicy).length;
+      const pendingCount = policies.filter(p => !isPassedPolicy(p) && !isFailedPolicy(p)).length;
 
-      const failedCount = policies.filter(p => {
-        const s = String(p.status || '').toLowerCase();
-        return s === 'rejected' || s === 'broken' || s === 'failed';
-      }).length;
-
-      let allPassed = policies.length > 0 && pendingCount === 0 && failedCount === 0;
-
-      // If no explicit policies, verify PR is active
-      if (policies.length === 0) {
-        try {
-          const showCmd = `az repos pr show --id ${prIdentifier} --output json`;
-          const showStdout = this.executor(showCmd);
-          const prData = JSON.parse(showStdout || '{}');
-          const status = String(prData.status || '').toLowerCase();
-          allPassed = status === 'active';
-        } catch (e) {
-          throw new Error(`Azure DevOps checkPrStatus could not verify PR ${prIdentifier}: ${e.message}`);
-        }
-      }
+      // Spec 00099: no policy associated with the PR yet is pending, not
+      // passed (mirrors the GitHub no-checks contract), even while the PR
+      // itself is active.
+      const allPassed = policies.length > 0 && pendingCount === 0 && failedCount === 0;
 
       return {
         checks: policies.map(p => ({
@@ -301,7 +417,7 @@ class AzureDevOpsProvider extends ScmProvider {
         allPassed,
         pendingCount,
         failedCount,
-        completed: pendingCount === 0
+        completed: policies.length > 0 && pendingCount === 0
       };
     } catch (err) {
       throw cliFailure('Azure DevOps checkPrStatus', err);
@@ -424,6 +540,9 @@ class AzureDevOpsProvider extends ScmProvider {
    */
   async mergePullRequest(options = {}) {
     const { prNumber, deleteSourceBranch = false, dryRun = false } = options;
+    if (typeof deleteSourceBranch !== 'boolean') {
+      throw new Error(`deleteSourceBranch must be a boolean for Azure DevOps merge: ${deleteSourceBranch}`);
+    }
     if (!prNumber) {
       throw new Error('prNumber is required to complete an Azure DevOps pull request.');
     }
@@ -435,10 +554,28 @@ class AzureDevOpsProvider extends ScmProvider {
     }
     const deleteFlag = deleteSourceBranch ? ' --delete-source-branch true' : '';
     try {
-      this.executor(`az repos pr update --id ${prNumber} --status completed${deleteFlag}`);
+      this.executor(`az repos pr update --id ${prNumber} --status completed${deleteFlag} --output json`);
       return { merged: true, dryRun: false, prNumber: Number(prNumber) };
     } catch (err) {
       throw cliFailure('Azure DevOps mergePullRequest', err);
+    }
+  }
+
+  /**
+   * Completes a work item (state Closed) with an optional delivery-reference
+   * discussion comment.
+   */
+  async closeIssue(options = {}) {
+    const { issueId, comment, dryRun } = validateCloseIssueInput(options);
+    if (dryRun) {
+      return { closed: true, dryRun: true, issueId };
+    }
+    const commentArg = comment ? ` --discussion "${comment.replace(/(["\\$`])/g, '\\$1')}"` : '';
+    try {
+      this.executor(`az boards work-item update --id ${issueId} --state Closed${commentArg} --output json`);
+      return { closed: true, dryRun: false, issueId };
+    } catch (err) {
+      throw cliFailure('Azure DevOps closeIssue', err);
     }
   }
 }
