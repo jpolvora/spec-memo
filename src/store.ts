@@ -48,6 +48,7 @@ export interface UpsertResult {
   path: string;
   superseded: boolean;
   recurrence?: boolean;
+  reactivated?: boolean;
 }
 
 export interface GetOptions {
@@ -201,7 +202,8 @@ export function findMatchingTrap(
   recordId: string,
   slug: string,
   pathPatterns: string[] | undefined,
-  body: string
+  body: string,
+  options?: { includeResolved?: boolean }
 ): MemoRecord | null {
   const newPatterns = (Array.isArray(pathPatterns) ? pathPatterns : []).slice().sort();
   const trapsDir = path.join(projectDir, 'traps');
@@ -212,8 +214,9 @@ export function findMatchingTrap(
     const trapPath = path.join(trapsDir, file);
     try {
       const existing = parseRecord(fs.readFileSync(trapPath, 'utf8'), trapPath);
+      const status = existing.frontmatter.status;
       if (
-        existing.frontmatter.status !== 'active' ||
+        (status !== 'active' && !(options?.includeResolved && status === 'resolved')) ||
         existing.frontmatter.id === recordId ||
         existing.frontmatter.id === slug
       ) {
@@ -232,6 +235,41 @@ export function findMatchingTrap(
     }
   }
   return null;
+}
+
+/**
+ * Frontmatter for a resolved trap reactivated by an above-threshold duplicate
+ * upsert: active status, active resolution fields cleared, the resolved cycle
+ * appended to resolutionHistory, and verifiedAtSha retained. Mirrors the
+ * history handling in reactivateRecord.
+ */
+function reactivatedFrontmatterForDuplicate(fm: RecordFrontmatter, now: string): RecordFrontmatter {
+  const history: ResolutionHistoryEntry[] = Array.isArray(fm.resolutionHistory)
+    ? [...fm.resolutionHistory]
+    : [];
+  if (
+    fm.status === 'resolved' ||
+    fm.resolvedAt !== undefined ||
+    fm.resolutionReason !== undefined ||
+    fm.resolutionPr !== undefined
+  ) {
+    const entry: ResolutionHistoryEntry = { reactivatedAt: now };
+    if (fm.resolvedAt !== undefined) entry.resolvedAt = String(fm.resolvedAt);
+    if (fm.resolutionReason !== undefined) entry.resolutionReason = String(fm.resolutionReason);
+    if (fm.resolutionPr !== undefined) entry.resolutionPr = String(fm.resolutionPr);
+    if (fm.verifiedAtSha !== undefined) entry.verifiedAtSha = String(fm.verifiedAtSha);
+    history.push(entry);
+  }
+  const next: RecordFrontmatter = {
+    ...fm,
+    status: 'active',
+    updated: now,
+    ...(history.length > 0 ? { resolutionHistory: history } : {})
+  };
+  delete next.resolvedAt;
+  delete next.resolutionReason;
+  delete next.resolutionPr;
+  return next;
 }
 
 /**
@@ -375,10 +413,16 @@ export async function upsertRecord(options: UpsertOptions): Promise<UpsertResult
     !options.frontmatter?.supersedes &&
     !existingRecord
   ) {
-    const match = findMatchingTrap(projectDir, recordId, slug, options.frontmatter?.pathPatterns, options.body);
+    const match = findMatchingTrap(projectDir, recordId, slug, options.frontmatter?.pathPatterns, options.body, {
+      includeResolved: true
+    });
     if (match && match.path) {
+      const wasResolved = match.frontmatter.status === 'resolved';
+      const baseFm = wasResolved
+        ? reactivatedFrontmatterForDuplicate(match.frontmatter, now)
+        : match.frontmatter;
       const bumpedFm: RecordFrontmatter = {
-        ...match.frontmatter,
+        ...baseFm,
         occurrences: occurrenceOf(match.frontmatter) + 1,
         lastSeen: now,
         updated: now
@@ -401,7 +445,8 @@ export async function upsertRecord(options: UpsertOptions): Promise<UpsertResult
         slug: String(match.frontmatter.slug || match.frontmatter.id),
         path: match.path,
         superseded: false,
-        recurrence: true
+        recurrence: true,
+        ...(wasResolved ? { reactivated: true } : {})
       };
     }
   }

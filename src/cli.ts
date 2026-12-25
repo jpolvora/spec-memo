@@ -17,7 +17,7 @@ import { startSseServer } from './server.js';
 import { startStatusServer } from './status.js';
 import { createActivityBus } from './activity.js';
 import { runShutdown, redactCommandForDisplay, type ShutdownScope } from './shutdown.js';
-import { backfillTrapRecurrence, listProjectRecords, reactivateRecord } from './store.js';
+import { backfillTrapRecurrence, listProjectRecords, reactivateRecord, resolveRecord } from './store.js';
 import { aliasLayer, rankActiveTraps, occurrenceOf, lastSeenOf, applyTrapClassification } from './recurrence.js';
 import { resolveProjectIdentity } from './identity.js';
 import { runSetup } from './setup.js';
@@ -247,6 +247,7 @@ Core Memory Commands:
   upsert          Write or update a memory record (trap, decision, spec, etc.)
   append          Append a changelog or audit run event
   forget          Supersede or archive a memory record
+  resolve         Mark a record resolved (issue fixed), retaining its history
   reactivate      Return a resolved record to active status
   gc              Apply TTL, compact shipped plans, compact logs, rebuild FTS
   promote         Copy one record into the product repository
@@ -641,6 +642,25 @@ Options:
   --layer         Filter by closed layer enum
   --limit         Maximum traps to list (default 10)
   --backfill      Write layer, module, occurrences, lastSeen onto existing traps
+  --cwd           Product repository working directory
+  --vaultRoot     Override vault root directory
+  --json          Output result as JSON
+  -h, --help      Show this help message`);
+    return;
+  }
+
+  if (cmd === 'resolve') {
+    console.log(`Usage: memo resolve <id> [options]
+
+Mark a record resolved (the underlying issue is fixed), retaining its file
+and resolution proof in frontmatter without writing a tombstone. Not an MCP tool.
+
+Options:
+  --id            Record unique ID (or positional <id>)
+  --kind, --slug  Address the record by kind and slug instead of id
+  --reason        Why the issue is fixed (resolutionReason)
+  --pr            Proof pull request URL (resolutionPr)
+  --commit        Fix commit SHA (verifiedAtSha)
   --cwd           Product repository working directory
   --vaultRoot     Override vault root directory
   --json          Output result as JSON
@@ -3660,6 +3680,64 @@ async function runCliInner(
 
   if (parsed.command === 'install_skills') {
     return runInstallSkillsCommand(parsed);
+  }
+
+  // Handle memo resolve command (CLI-only; delegates to the store lifecycle)
+  if (parsed.command === 'resolve') {
+    try {
+      if (isRemoteMode) {
+        throw new Error(
+          "Command 'resolve' is not available in remote mode (data resides on remote daemon)."
+        );
+      }
+      const id =
+        (typeof parsed.options.id === 'string' ? parsed.options.id : undefined) ||
+        parsed.positionals[0];
+      const kind = (parsed.options.kind as string) || undefined;
+      const slug = (parsed.options.slug as string) || undefined;
+      if (!id && !(kind && slug)) {
+        throw new Error("Either 'id' or both 'kind' and 'slug' must be provided for resolve");
+      }
+      const reason =
+        (typeof parsed.options.reason === 'string' ? parsed.options.reason : undefined) ??
+        (typeof parsed.options.resolutionReason === 'string'
+          ? parsed.options.resolutionReason
+          : undefined);
+      const pr =
+        (typeof parsed.options.pr === 'string' ? parsed.options.pr : undefined) ??
+        (typeof parsed.options.resolutionPr === 'string' ? parsed.options.resolutionPr : undefined);
+      const commit =
+        (typeof parsed.options.commit === 'string' ? parsed.options.commit : undefined) ??
+        (typeof parsed.options.verifiedAtSha === 'string' ? parsed.options.verifiedAtSha : undefined);
+      const result = await resolveRecord({
+        cwd: (parsed.options.cwd as string) || process.cwd(),
+        vaultRoot: (parsed.options.vaultRoot as string) || undefined,
+        projectId:
+          (parsed.options.projectId as string) || (parsed.options.project as string) || undefined,
+        id,
+        kind: kind as RecordKind | undefined,
+        slug,
+        reason,
+        pr,
+        commit
+      });
+      if (parsed.isJson) {
+        printJson(result);
+      } else if (result.alreadyResolved && result.message) {
+        console.log(`[RESOLVE] ${result.message}`);
+      } else {
+        console.log(`[RESOLVE] Record ${result.id} resolved`);
+      }
+      return 0;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (parsed.isJson) {
+        printJson({ isError: true, error: msg, code: 'RESOLVE_ERROR' });
+      } else {
+        console.error(`Resolve failed: ${msg}`);
+      }
+      return 1;
+    }
   }
 
   // Handle memo reactivate command (CLI-only; delegates to the store lifecycle)
