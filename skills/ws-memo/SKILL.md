@@ -160,10 +160,11 @@ memo bootstrap --path src/store/sqlite.ts --slug feature-auth --maxBytes 16384
 #### Parameter Specification
 - `query` (string, optional): Full-text search term or query string.
 - `kinds` (string[], optional): Filter by record kind. Allowed values: `["trap", "decision", "spec", "plan", "state", "log", "scratch", "review"]`. **Must be an array of strings.**
-- `status` (string, optional): Filter by status. Allowed: `"active"`, `"paused"`, `"shipped"`, `"superseded"`, `"archived"`.
+- `status` (string, optional): Filter by status. Allowed: `"active"`, `"paused"`, `"shipped"`, `"superseded"`, `"archived"`, `"resolved"`.
 - `tags` (string[], optional): Filter by tags. **Must be an array of strings.**
 - `path` (string, optional): Match records whose `pathPatterns` cover this path.
 - `includeScratch` (boolean, optional): Include `scratch` records (defaults to `false`).
+- `includeInactive` (boolean, optional): Include inactive records — `resolved`, `archived`, and `superseded` (defaults to `false`; an explicit `status` filter also returns them). CLI: `--include-inactive`.
 - `sort` (string, optional): `"relevance"` (default), `"occurrences"`, `"updated"`, or `"hits"`.
 - `hitIds` (string[], optional): Record ids to acknowledge as retrieval hits after search. **Bare search does not increment `hits`.**
 - `sessionId` (string, optional): Hit de-dupe when recording `hitIds` (reuse prompt `sessionId`).

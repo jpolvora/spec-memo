@@ -102,7 +102,7 @@ function sweepExpiredRecords(
         const content = fs.readFileSync(filePath, 'utf8');
         const record = parseRecord(content, filePath);
         const fm = record.frontmatter;
-        if (fm.status === 'archived' || fm.compacted) continue;
+        if (fm.status === 'archived' || fm.status === 'resolved' || fm.compacted) continue;
 
         const defaultDays = defaultTtlDaysForKind(fm.kind, options.scratchTtlDays, options.reviewTtlDays);
         if (!isRecordExpiredAt(fm, options.now, defaultDays)) continue;
