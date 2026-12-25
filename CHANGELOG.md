@@ -1,5 +1,10 @@
 # Changelog
 
+### [2026-12-25] Agent: opencode
+- **Prompt**: Release v0.39.0 — bump and make sure consumers can install/update; includes the trap-resolution lifecycle (issue #100, spec 00100, PR #103)
+- **Done**: Shipped the resolve/reactivate lifecycle (new `resolved` status, inactive search filtering with `--include-inactive`, prompt actions, duplicate-recurrence reactivation, GC retention) with README/FEATURES/ws-* skill updates; adapted AGENTS.md to the SDW autoload workflow; fixed consumer GitHub installs (committed `dist/`, renamed the `build` script to `compile` so pacote skips its preparatory install, dropped `prepare`) and verified fresh install + skills/binary update from the installed binary
+- **Result**: `npm test` 1016/1016 PASS; `npm run compile` and `check:site` PASS; PR #103 merged to `develop`; consumer install verified end-to-end (GitHub `#develop` prefix install, `memo resolve --help`, `install-skills` routing at v0.39.0)
+
 ### [2026-12-25 10:56] Agent: opencode
 - **Prompt**: Update gh repo CI/CD PR actions to opencode-v2 with beam-contributor; check spec-driven-workflow repo to copy updated ideas
 - **Done**: Aligned agentic-code-review workflow with upstream SDW: SDW_CODE_REVIEW_* variables (opencode-v2, opencode-go/beam-contributor, max; legacy AGENTIC_* fallback), credentials-skip step, PR-context numeric/non-empty hardening, max-rounds/ref/SHA256 runner pinning, quota fast-fail detection, score-min 5, vendored sdw-* and .sdw runtime excludes, Node 22; set SDW repo variables and removed superseded AGENTIC_* variables
